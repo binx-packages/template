@@ -753,7 +753,7 @@ private fn at_sign(sx: Src, toks: List[Tok], start: Int, i: Int) -> Scanned! {
     return Scanned(flush(toks, s, start, i), i + 1, i + 2)
   }
   let after_directive = start == i and toks.len() > 0 and toks[toks.len() - 1].kind == T_DIR
-  if i > 0 and (is_ident(s.byte(i - 1)) or s.byte(i - 1) == 46) and not after_directive {
+  if i > 0 and is_ident(s.byte(i - 1)) and not after_directive {
     return Scanned(toks, start, i + 1)
   }
   var k = i + 1
@@ -4609,8 +4609,8 @@ fn sms_parts(text: String) -> Int {
 }
 
 // Characters outside GSM-7 and what they become.
-let SMS_FROM = ["’", "‘", "‚", "′", "“", "”", "„", "«", "»", "–", "—", "‐", "−", "…", "•", "`", "œ", "Œ", "Ÿ", "€"]
-let SMS_TO = ["'", "'", "'", "'", "\"", "\"", "\"", "\"", "\"", "-", "-", "-", "-", "...", "-", "'", "oe", "OE", "Y", "€"]
+let SMS_FROM = ["’", "‘", "‚", "′", "“", "”", "„", "«", "»", "–", "—", "‐", "−", "…", "•", "·", "`", "œ", "Œ", "Ÿ", "°", "×", "÷"]
+let SMS_TO = ["'", "'", "'", "'", "\"", "\"", "\"", "\"", "\"", "-", "-", "-", "-", "...", "-", "-", "'", "oe", "OE", "Y", "o", "x", "/"]
 
 // A character as GSM-7 has it, or a close one.
 private fn to_gsm(ch: String) -> String {

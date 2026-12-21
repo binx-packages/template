@@ -39,12 +39,12 @@ fn bench_read_only() -> Int {
   source().len() + data().len()
 }
 
-// Reading the template into its tree.
+// Reading the template into its tree (and the data, as Go does).
 fn bench_compile() -> Int {
   let t = template.compile(source()) catch {
     return 0
   }
-  t.nodes.len()
+  t.nodes.len() + data().len()
 }
 
 // The email as HTML (escaped), 100 times.

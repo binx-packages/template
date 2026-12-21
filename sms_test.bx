@@ -35,7 +35,7 @@ fn test_gsm7_and_parts() {
   assert_eq(template.sms_parts(fill("😀", 35)), 1)
   assert_eq(template.sms_parts(fill("😀", 36)), 2)
   let o = template.Options()
-  assert_eq(template.sms_text("“Œuvre” — Ÿ • `x` 😀 œ   !", o), "\"OEuvre\" - Y - 'x' 😀 oe !")
+  assert_eq(template.sms_text("“Œuvre” — Ÿ • `x` 😀 œ   ! n° 2×3", o), "\"OEuvre\" - Y - 'x' 😀 oe ! no 2x3")
 }
 
 // `s` n times.
