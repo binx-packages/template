@@ -38,6 +38,9 @@ fn test_foreach_and_loop() -> ! {
   let nested = '@foreach ($grid as $row)@foreach ($row as $c){{ $loop->depth }}{{ $loop->parent->index }}{{ $c }} @endforeach@endforeach'
   assert_eq(r(nested, D), "201 202 213 ")
   assert_eq(r('@foreach ($none as $i) x @endforeach.', D), ".")
+  let whole = '@foreach ($grid as $row){{ $row[0] }}{{ json($loop) }}@foreach ($row as $c){{ $loop[$k] }}@endforeach @endforeach'
+  assert_eq(r(whole, '{"grid": [[1]], "k": "depth"}'), '1{"index":0,"iteration":1,"remaining":0,"count":1,"first":true,"last":true,"even":false,"odd":true,"depth":1,"parent":null}2 '.replace('"', "&quot;"))
+  assert(fails('@foreach ($items as $i){{ $loop->nope }}@endforeach', D).contains("there is no \"nope\""), "loop key")
   assert(fails('@foreach ($n as $i) x @endforeach', D).contains("@foreach needs a list"), "number")
   assert(fails('@foreach (x)@endforeach', D).contains("is written @foreach"), "no as")
   assert(fails('@foreach ($items as $1x)@endforeach', D).contains("expected a variable name"), "name")

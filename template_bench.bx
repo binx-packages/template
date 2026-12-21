@@ -1,0 +1,58 @@
+/*
+  template_bench.bx: benchmarks (binx bench). The same work as Go's in
+  bench/go: an order email (bench/order.blade.php, 20 lines from
+  bench/order.json) read once, then rendered 100 times. Each benchmark
+  reads the files first, as Go's does; "read only" measures that part
+  alone. README.md has the numbers.
+*/
+
+import fs
+import jsonvalue
+import template
+
+private fn source() -> String {
+  fs.read("bench/order.blade.php") catch ""
+}
+
+private fn data() -> jsonvalue.Value {
+  jsonvalue.parse(fs.read("bench/order.json") catch '{}') catch jsonvalue.Null
+}
+
+// Renders the email 100 times with these options; the total length.
+private fn render_100(o: template.Options) -> Int {
+  let t = template.compile_with("order", source(), o) catch {
+    return 0
+  }
+  let e = template.engine_with(o) catch {
+    return 0
+  }
+  let d = data()
+  var n = 0
+  for _i in 0..100 {
+    n += (e.render_template(t, d) catch "").len()
+  }
+  n
+}
+
+// Reading the two files alone, to subtract.
+fn bench_read_only() -> Int {
+  source().len() + data().len()
+}
+
+// Reading the template into its tree.
+fn bench_compile() -> Int {
+  let t = template.compile(source()) catch {
+    return 0
+  }
+  t.nodes.len()
+}
+
+// The email as HTML (escaped), 100 times.
+fn bench_render_html_100() -> Int {
+  render_100(template.Options())
+}
+
+// The email as plain text (nothing escaped), 100 times.
+fn bench_render_text_100() -> Int {
+  render_100(template.Options(mode: "text"))
+}

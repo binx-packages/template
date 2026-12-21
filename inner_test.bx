@@ -59,7 +59,7 @@ fn test_inner_steps() {
 fn test_inner_rendering_steps() -> ! {
   let t = template.compile('x')?
   let cx = template.Cx(template.engine(), t, 0)
-  let env = template.Env([{}], {}, {}, {})
+  let env = template.Env([{}], {}, {}, {}, [])
   assert_eq(template.node(cx, env, template.Text("t"))?.text, "t")
   assert_eq(template.node(cx, env, template.Echo(template.Lit(jsonvalue.string("<")), false, 0))?.text, "&lt;")
   assert_eq(template.component_node(cx, env, template.Text("t"))?.text, "")

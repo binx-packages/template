@@ -381,7 +381,7 @@ type Arm {
 }
 
 // What a @foreach walks: the list, its variable names, and whether the
-// body reads $loop (it's only built when it does).
+// body may read $loop (its place is only kept when it may).
 type Loop {
   src: Expr
   key: String
@@ -2235,6 +2235,13 @@ type Env {
   sections: Map[String, String]
   stacks: Map[String, String]
   fronts: Map[String, String]
+  loops: List[Turn]
+}
+
+// Where a @foreach is: its turn (from 0) and how many turns it has.
+type Turn {
+  i: Int
+  count: Int
 }
 
 // Text rendered, the variables after it, and a @break or @continue on its way out.
@@ -2264,7 +2271,7 @@ private fn render_top(e: Engine, t: Template, data: jsonvalue.Value) -> String! 
   if not data.is_object() and not data.is_null() {
     return Invalid("{t.name}: the data must be an object, not {data.kind()}", {"template": t.name, "data": data.kind()})
   }
-  let env = Env([frame_of(data)], {}, {}, {})
+  let env = Env([frame_of(data)], {}, {}, {}, [])
   let cx = Cx(e, t, 0)
   var out = run(cx, env, t).text
   if e.options.mode == "sms" {
@@ -2416,10 +2423,34 @@ private fn drop_top(env: Env) -> Env {
 // The $loop names, in order.
 let LOOP_KEYS = ["index", "iteration", "remaining", "count", "first", "last", "even", "odd", "depth", "parent"]
 
-// $loop for turn `i` of `count`.
-private fn loop_value(i: Int, count: Int, depth: Int, parent: jsonvalue.Value) -> jsonvalue.Value {
-  let turn = i + 1
-  let vals = [jsonvalue.int(i), jsonvalue.int(turn), jsonvalue.int(count - turn), jsonvalue.int(count), jsonvalue.bool(i == 0), jsonvalue.bool(turn == count), jsonvalue.bool(turn % 2 == 0), jsonvalue.bool(turn % 2 == 1), jsonvalue.int(depth), parent]
+/*
+  One member of $loop for the loop `level` deep (from 0), made only
+  when it's read; none for a name $loop doesn't have.
+*/
+private fn loop_field(loops: List[Turn], level: Int, key: String) -> jsonvalue.Value? {
+  let t = loops[level]
+  let turn = t.i + 1
+  match key {
+    "index" -> jsonvalue.int(t.i)
+    "iteration" -> jsonvalue.int(turn)
+    "remaining" -> jsonvalue.int(t.count - turn)
+    "count" -> jsonvalue.int(t.count)
+    "first" -> jsonvalue.bool(t.i == 0)
+    "last" -> jsonvalue.bool(turn == t.count)
+    "even" -> jsonvalue.bool(turn % 2 == 0)
+    "odd" -> jsonvalue.bool(turn % 2 == 1)
+    "depth" -> jsonvalue.int(level + 1)
+    "parent" -> if level > 0 { loop_object(loops, level - 1) } else { jsonvalue.Null }
+    _ -> none
+  }
+}
+
+// The whole $loop, as an object.
+private fn loop_object(loops: List[Turn], level: Int) -> jsonvalue.Value {
+  var vals: List[jsonvalue.Value] = []
+  for k in LOOP_KEYS {
+    vals.push(loop_field(loops, level, k) ?? jsonvalue.Null)
+  }
   jsonvalue.Obj(jsonvalue.Fields(names: LOOP_KEYS, vals: vals))
 }
 
@@ -2447,20 +2478,13 @@ private fn each_loop(cx: Cx, env: Env, on: Loop, body: List[Node], empty: List[N
   if count > cx.eng.options.max_loop {
     return bad_step(cx, on.at, "this loop has {count} turns, more than max_loop ({cx.eng.options.max_loop})")
   }
-  var parent = jsonvalue.Null
-  var depth = 1
-  if on.uses_loop {
-    match lookup(env, "loop") {
-      some(p) -> {
-        parent = p
-        depth = ((p.get("depth") ?? jsonvalue.Null).as_int() ?? 0) + 1
-      }
-      none -> {}
-    }
-  }
   var e = env
   e.frames.push({})
   let top = e.frames.len() - 1
+  if on.uses_loop {
+    e.loops.push(Turn(0, count))
+  }
+  let level = e.loops.len() - 1
   var parts: List[String] = []
   var size = 0
   for i in 0..count {
@@ -2470,7 +2494,7 @@ private fn each_loop(cx: Cx, env: Env, on: Loop, body: List[Node], empty: List[N
       frame[on.key] = if names.len() > 0 { jsonvalue.string(names[i]) } else { jsonvalue.int(i) }
     }
     if on.uses_loop {
-      frame["loop"] = loop_value(i, count, depth, parent)
+      e.loops[level] = Turn(i, count)
     }
     e.frames[top] = frame
     let st = nodes(cx, e, body)
@@ -2483,10 +2507,24 @@ private fn each_loop(cx: Cx, env: Env, on: Loop, body: List[Node], empty: List[N
       break
     }
     if what == 2 {
-      return Step(parts.join(""), drop_top(e), st.flow, st.levels - 1)
+      return Step(parts.join(""), drop_loop(drop_top(e), on.uses_loop), st.flow, st.levels - 1)
     }
   }
-  Step(parts.join(""), drop_top(e), NONE, 0)
+  Step(parts.join(""), drop_loop(drop_top(e), on.uses_loop), NONE, 0)
+}
+
+// The variables without the innermost loop's $loop, when it had one.
+private fn drop_loop(env: Env, had: Bool) -> Env {
+  if not had {
+    return env
+  }
+  var e = env
+  var loops: List[Turn] = []
+  for k in 0..env.loops.len() - 1 {
+    loops.push(env.loops[k])
+  }
+  e.loops = loops
+  e
 }
 
 // @for (with its own frame for the counter) and @while (no init, no step).
@@ -2712,9 +2750,11 @@ private fn component_node(cx: Cx, env: Env, c: Node) -> Step! {
       vars["attributes"] = attributes(jsonvalue.Fields(names: names, vals: vals))
       var inside = e
       inside.frames = [vars]
+      inside.loops = []
       let out = run(cx, inside, t)
       var back = out.env
       back.frames = e.frames
+      back.loops = e.loops
       Step(out.text, back, NONE, 0)
     }
     _ -> Step("", env, NONE, 0)
@@ -2818,10 +2858,23 @@ private fn eval(cx: Cx, env: Env, e: Expr, soft: Bool) -> jsonvalue.Value! {
     Var(name, at) -> {
       match lookup(env, name) {
         some(v) -> v
-        none -> missing(cx, soft, at, "${name} is not defined")
+        none -> {
+          if name == "loop" and env.loops.len() > 0 {
+            return loop_object(env.loops, env.loops.len() - 1)
+          }
+          missing(cx, soft, at, "${name} is not defined")
+        }
       }
     }
-    Get(t, k, s, at) -> get(cx, eval(cx, env, t, soft or s), eval(cx, env, k, false), soft or s, at)
+    Get(t, k, s, at) -> {
+      if env.loops.len() > 0 {
+        match loop_member(env, t, k) {
+          some(v) -> return v
+          none -> {}
+        }
+      }
+      get(cx, eval(cx, env, t, soft or s), eval(cx, env, k, false), soft or s, at)
+    }
     Call(id, name, args, at) -> call(cx, env, id, name, args, at, soft)
     Not(x) -> jsonvalue.bool(not truthy(eval(cx, env, x, soft)))
     Neg(x, at) -> arith(cx, SUB, jsonvalue.int(0), eval(cx, env, x, soft), at)
@@ -2862,6 +2915,22 @@ private fn eval(cx: Cx, env: Env, e: Expr, soft: Bool) -> jsonvalue.Value! {
       }
       o
     }
+  }
+}
+
+// $loop->name read straight from the loop, without building $loop.
+private fn loop_member(env: Env, t: Expr, k: Expr) -> jsonvalue.Value? {
+  match t {
+    Var(name, _) -> {
+      if name != "loop" {
+        return none
+      }
+      match k {
+        Lit(key) -> loop_field(env.loops, env.loops.len() - 1, key.as_string() ?? "")
+        _ -> none
+      }
+    }
+    _ -> none
   }
 }
 

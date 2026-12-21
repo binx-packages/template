@@ -1,0 +1,7 @@
+<h1>Bonjour {{ .customer.name }}</h1>
+<p>Commande n° {{ .id }} pour {{ upper .customer.city }}</p>
+<table>
+{{ range $i, $line := .lines }}<tr class="{{ if even $i }}odd{{ else }}even{{ end }}"><td>{{ $line.item }}</td><td>{{ $line.qty }}</td><td>{{ $line.price }} $</td></tr>
+{{ end }}</table>
+{{ if .note }}<p>{{ .note }}</p>
+{{ end }}<p>Total : {{ .total }} $</p>

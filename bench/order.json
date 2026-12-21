@@ -1,0 +1,111 @@
+{
+ "id": 1042,
+ "customer": {
+  "name": "Léa Tremblay",
+  "city": "Montréal"
+ },
+ "note": "Livrer à la porte arrière, s.v.p.",
+ "total": "187.45",
+ "lines": [
+  {
+   "item": "latte",
+   "qty": 1,
+   "price": "3.00"
+  },
+  {
+   "item": "croissant",
+   "qty": 2,
+   "price": "4.37"
+  },
+  {
+   "item": "thé vert",
+   "qty": 3,
+   "price": "5.74"
+  },
+  {
+   "item": "muffin aux bleuets",
+   "qty": 1,
+   "price": "6.11"
+  },
+  {
+   "item": "pain & fromage",
+   "qty": 2,
+   "price": "7.48"
+  },
+  {
+   "item": "<b>café</b> glacé",
+   "qty": 3,
+   "price": "3.85"
+  },
+  {
+   "item": "bagel",
+   "qty": 1,
+   "price": "4.22"
+  },
+  {
+   "item": "chocolat chaud",
+   "qty": 2,
+   "price": "5.59"
+  },
+  {
+   "item": "latte",
+   "qty": 3,
+   "price": "6.96"
+  },
+  {
+   "item": "croissant",
+   "qty": 1,
+   "price": "7.33"
+  },
+  {
+   "item": "thé vert",
+   "qty": 2,
+   "price": "3.70"
+  },
+  {
+   "item": "muffin aux bleuets",
+   "qty": 3,
+   "price": "4.07"
+  },
+  {
+   "item": "pain & fromage",
+   "qty": 1,
+   "price": "5.44"
+  },
+  {
+   "item": "<b>café</b> glacé",
+   "qty": 2,
+   "price": "6.81"
+  },
+  {
+   "item": "bagel",
+   "qty": 3,
+   "price": "7.18"
+  },
+  {
+   "item": "chocolat chaud",
+   "qty": 1,
+   "price": "3.55"
+  },
+  {
+   "item": "latte",
+   "qty": 2,
+   "price": "4.92"
+  },
+  {
+   "item": "croissant",
+   "qty": 3,
+   "price": "5.29"
+  },
+  {
+   "item": "thé vert",
+   "qty": 1,
+   "price": "6.66"
+  },
+  {
+   "item": "muffin aux bleuets",
+   "qty": 2,
+   "price": "7.03"
+  }
+ ]
+}
