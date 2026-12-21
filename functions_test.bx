@@ -1,0 +1,126 @@
+/*
+  functions_test.bx: the built-in functions and filters, and yours.
+*/
+
+import jsonvalue
+import template
+
+fn r(src: String, data: String) -> String! {
+  template.render_value(template.compile(src), jsonvalue.parse(data))
+}
+
+fn rt(src: String, data: String) -> String! {
+  template.render_value(template.compile_with("t", src, template.Options(mode: "text")), jsonvalue.parse(data))
+}
+
+fn fails(src: String, data: String) -> String {
+  match r(src, data) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+let D = '{"name": "léa tremblay", "city": "Montréal", "s": "  Québec  ", "list": [3, 1, 2], "words": "un deux trois quatre", "lines": [{"item": "latte", "qty": 2, "price": 5.25, "box": {"w": 1}}, {"item": "thé", "qty": 0, "price": 3, "box": {"w": 2}}], "obj": {"a": 1, "b": 2}, "big": 1234567.891, "neg": -1234.5}'
+
+fn test_case() -> ! {
+  assert_eq(r('{{ upper($city) }} {{ $city | lower }} {{ $name->title() }} {{ ucwords("saint-jean de l\'île") }} {{ capitalize("hÉLÈNE") }} {{ ucfirst("éric") }} {{ lcfirst("Éric") }}', D), "MONTRÉAL montréal Léa Tremblay Saint-Jean De L&#039;île Hélène Éric éric")
+  assert_eq(r('{{ strtoupper("abc") }} {{ Str::upper("œuf ÿ") }} {{ lower("ŒUF Ÿ À×") }} {{ upper("à÷") }} {{ ucfirst("") }} {{ lcfirst("") }} {{ title("rue (est)/ouest \\"x\\"") }}', D), "ABC ŒUF Ÿ œuf ÿ à× À÷   Rue (Est)/Ouest &quot;X&quot;")
+}
+
+fn test_trim_length_and_text() -> ! {
+  assert_eq(r('[{{ trim($s) }}][{{ ltrim($s) }}][{{ rtrim($s) }}][{{ trim("--a--", "-") }}]', D), "[Québec][Québec  ][  Québec][a]")
+  assert_eq(r('{{ length($city) }} {{ count($list) }} {{ strlen($city) }} {{ length($obj) }} {{ length(12) }} {{ len(null) }}', D), "8 3 9 2 2 0")
+  assert_eq(r('{{ join($list, ", ") }}|{{ implode("-", $list) }}|{{ implode($list) }}|{{ implode($list, "+") }}|{{ join($obj) }}', D), "3, 1, 2|3-1-2|312|3+1+2|12")
+  assert_eq(r('{{ json(split("a,b", ",")) }} {{ json(explode(" ", "x y")) }} {{ json(split("été", "")) }}', D), "[&quot;a&quot;,&quot;b&quot;] [&quot;x&quot;,&quot;y&quot;] [&quot;é&quot;,&quot;t&quot;,&quot;é&quot;]")
+  assert_eq(r('{{ replace($city, "réal", "-Royal") }} {{ replace("abc", ["a" => "1", "" => "z", "c" => "3"]) }} {{ replace("abc", "", "x") }} {{ str_replace(["a", "b", ""], ["1"], "abc") }} {{ str_replace("a", "A", "aa") }}', D), "Mont-Royal 1b3 abc 1c AA")
+  assert_eq(r('{{ truncate($words, 6) }}|{{ limit($words, 6) }}|{{ Str::limit($words, 50) }}|{{ truncate("abc", 2, "!") }}|{{ words($words, 2) }}|{{ words($words, 9) }}|{{ words($words, 1, " >") }}', D), "un deu…|un deu...|un deux trois quatre|ab!|un deux...|un deux trois quatre|un &gt;")
+  assert_eq(r('{{ wordcount($words) }} {{ str_word_count("a\tb\nc") }} {{ wordwrap($words, 8) }}|{{ wordwrap("a b", 1, "/") }}', D), "4 3 un deux\ntrois\nquatre|a/b")
+  assert_eq(r('{{ slug("Rue Saint-Denis, Montréal!") }} {{ Str::slug("Œuvre & Ça", "_") }} {{ urlencode("a b/é~") }}', D), "rue-saint-denis-montreal oeuvre_ca a%20b%2F%C3%A9~")
+  assert_eq(r('[{{ repeat("ab", 3) }}][{{ str_repeat("x", 0) }}][{{ pad("7", 3, "0", "left") }}][{{ str_pad("a", 4, "-=", STR_PAD_BOTH) }}][{{ pad("a", 3) }}][{{ pad("abcd", 2) }}]', D), "[ababab][][007][-a-=][a  ][abcd]")
+  assert(fails('{{ pad("a", 3, "") }}', D).contains("something to pad with"), "pad")
+  assert_eq(r('{{ first($list) }}{{ last($list) }}{{ first("été") }}{{ last("été") }}[{{ first("") }}][{{ first([]) }}]{{ json(reverse($list)) }}{{ reverse("été") }}', D), "32éé[][][2,1,3]été")
+  assert_eq(r('{{ json(sort($list)) }} {{ json(pluck(sort($lines, "price"), "item")) }} {{ json(unique([1, "1", 1, 2])) }} {{ json(keys($obj)) }} {{ json(keys($list)) }} {{ json(values($obj)) }}', D), "[1,2,3] [&quot;thé&quot;,&quot;latte&quot;] [1,&quot;1&quot;,2] [&quot;a&quot;,&quot;b&quot;] [0,1,2] [1,2]")
+  assert_eq(r('{{ json(slice($list, 1)) }} {{ json(slice($list, -2, 1)) }} {{ slice("Montréal", 4, 3) }} {{ json(slice($list, 9)) }} {{ json(slice($list, -9, -1)) }} {{ json(slice($list, 2, -3)) }} {{ slice("abc", 1, 9) }}', D), "[1,2] [1] réa [] [3,1] [] bc")
+  assert_eq(r('{{ json(pluck($lines, "box.w")) }} {{ json(map($lines, "nope")) }} {{ json(pluck(where($lines, "qty"), "item")) }} {{ json(pluck(where($lines, "item", "thé"), "qty")) }} {{ get($lines, "1.box.w") }} {{ get($obj, "z", "d") }} {{ data_get($obj, "a") }}', D), "[1,2] [null,null] [&quot;latte&quot;] [0] 2 d 1")
+}
+
+fn test_tests_and_conversions() -> ! {
+  assert_eq(r('{{ contains($city, "réal") }}{{ str_contains($list, 9) }}{{ starts_with($city, "Mon") }}{{ ends_with($city, "x") }}{{ in_array(2, $list) }}{{ has($obj, "a") }}{{ array_key_exists("z", $obj) }}', D), "1111")
+  assert_eq(r('{{ string(5) }}{{ int("12.9") }}{{ int("x") }}{{ intval(true) }} {{ float("2.5") }} {{ bool("0") ? "t" : "f" }}{{ boolval([1]) ? "t" : "f" }}', D), "51201 2.5 ft")
+  assert_eq(r('{{ is_numeric("1.5") }}{{ is_numeric("x") }}{{ is_numeric([1]) }}{{ is_array($obj) }}{{ is_string(1) }}{{ is_null(null) }} {{ type($list) }} {{ gettype(1) }}', D), "111 array number")
+  assert_eq(r('{{ isset($name, $city) }}{{ isset($nope) }}{{ empty($nope) }}{{ empty($name) }}{{ default($nope, "d") }}{{ default("", "e") }}{{ $nope | default("f") }}{{ default($name, "x") }}', D), "11defléa tremblay")
+  assert_eq(r('{{ json(range(3)) }} {{ json(range(1, 3)) }} {{ json(range(5, 1, 2)) }} {{ json(range(0, 6, -3)) }} {{ json(range(0)) }}', D), "[0,1,2] [1,2,3] [5,3,1] [0,3,6] []")
+  assert(fails('{{ range(1, 2, 0) }}', D).contains("step other than 0"), "step")
+  assert(fails('{{ range(1, 999999999) }}', D).contains("more than max_loop"), "range size")
+  assert(fails('{{ upper(1, 2) }}', D).contains("takes 1 values"), "arity")
+  assert_eq(r('{{ json(chunk([1, 2, 3], 2)) }} {{ json(batch([1, 2], 2)) }} {{ json(merge([1], [2, 3])) }} {{ json(merge($obj, ["b" => 3, "c" => 4])) }} {{ json(only($obj, "a")) }} {{ json(except($obj, ["a"])) }}', D), '[[1,2],[3]] [[1,2]] [1,2,3] {&quot;a&quot;:1,&quot;b&quot;:3,&quot;c&quot;:4} {&quot;a&quot;:1} {&quot;b&quot;:2}')
+  assert(fails('{{ chunk($list, 0) }}', D).contains("size of 1 or more"), "chunk")
+  assert(fails('{{ round("x") }}', D).contains("expected a number"), "round")
+  assert(fails('{{ repeat("x", "y") }}', D).contains("expected a whole number"), "int arg")
+  assert(fails('{{ upper($list) }}', D) == "", "upper of a list is empty")
+}
+
+fn test_html_functions() -> ! {
+  assert_eq(r('{{ nl2br("a<\nb") }}|{!! nl2br("x\r\ny") !!}|{{ e("<") }}|{{ escape(e("<")) }}|{{ safe("<b>") }}|{{ raw("<i>") }}|{{ striptags("<p>a <b>b</b></p>< c") }}', D), "a&lt;<br />\nb|x<br />\ny|&lt;|&lt;|<b>|<i>|a b&lt; c")
+  assert_eq(rt('{{ nl2br("a<\nb") }}|{{ "<" }}', D), "a<<br />\nb|<")
+  assert_eq(r('{{ json($obj) }}|{!! json($obj, true) !!}|{!! json_encode("é") !!}', D), '{&quot;a&quot;:1,&quot;b&quot;:2}|{' + "\n  \"a\": 1,\n  \"b\": 2\n" + '}|"é"')
+  assert_eq(r('{{ $name | upper | truncate(3) }} {{ $city->upper() }} {{ $list | join("-") }} {{ $lines[0]->item->upper() }}', D), "LÉA… MONTRÉAL 3-1-2 LATTE")
+  assert_eq(template.escape_html("<a href=\"x\">l'été & co</a>"), "&lt;a href=&quot;x&quot;&gt;l&#039;été &amp; co&lt;/a&gt;")
+  let safe = template.safe("<b>x</b>")
+  assert(safe.is_object(), "safe is an object")
+}
+
+fn test_numbers_and_money() -> ! {
+  assert_eq(r('{{ number($big) }}|{{ number($big, 2) }}|{{ number_format($big, 2, ".", ",") }}|{{ number($neg, 1) }}|{{ number(-0.001, 2) }}|{{ number(999) }}|{{ number("12") }}', D), "1 234 568|1 234 567,89|1,234,567.89|-1 234,5|0,00|999|12")
+  assert_eq(r('{{ money($big) }}|{{ money($neg) }}|{{ currency(5, 0) }}|{{ percent(0.155) }}|{{ percent(0.155, 1) }}|{{ number(1e25) }}|{{ number(0.5, -1) }}|{{ number(1, 30) }}', D), "1 234 567,89 $|-1 234,50 $|5 $|16 %|15,5 %|10 000 000 000 000 000 905 969 664|1|1,00000000000000000000")
+  assert_eq(r('{{ round(2.345, 2) }} {{ round(2.5) }} {{ floor(-2.5) }} {{ ceil(2.1) }} {{ abs(-3) }} {{ round(1e30) }} {{ floor(1e30) }} {{ ceil(1e30) }} {{ abs(-1e30) }}', D), "2.35 3 -3 3 3 1e30 1e30 1e30 1e30")
+  assert_eq(r('{{ min($list) }} {{ max($list) }} {{ min(4, 2, 8) }} {{ max("a", "b") }} [{{ min([]) }}] {{ sum($list) }} {{ sum($lines, "price") }} {{ sum([]) }}', D), "1 3 2 b [] 6 8.25 0")
+  assert(fails('{{ number([1]) }}', D).contains("expected a number, not array"), "number")
+  assert(fails('{{ number(true) }}', D).contains("expected a number, not boolean"), "bool")
+  assert_eq(r('{{ filesize(512) }} {{ filesize(1500) }} {{ filesizeformat(2500000) }} {{ filesize(3e18) }}', D), "512 bytes 1,5 kB 2,5 MB 3000,0 PB")
+  assert_eq(r('{{ format("%s a %d ans, %.2f $ (%f) 100%%", $name, "31.9", 1234.5, 1) }}|{{ sprintf("x%") }}|{{ format("%.1f", 2) }}', D), "léa tremblay a 31 ans, 1234,50 $ (1,000000) 100%|x%|2,0")
+  assert(fails('{{ format("%s %s", 1) }}', D).contains("more % than values"), "format")
+  assert(fails('{{ format("%x", 1) }}', D).contains("format knows"), "format kind")
+  assert_eq(r('{{ plural(1, "item") }} {{ plural(0, "item") }} {{ pluralize(2, "cheval", "chevaux") }} {{ plural(-1.5, "a", "b") }}', D), "item item chevaux a")
+}
+
+fn test_english_locale() -> ! {
+  let o = template.Options(locale: "en-CA")
+  let t = template.compile_with("t", '{{ money(-1234.5) }} {{ number(1234.5, 1) }} {{ percent(0.5) }} {{ plural(0, "item") }} {{ plural(-1, "item") }} {{ date("2026-12-17", "dddd D MMMM, ddd MMM") }}', o)?
+  assert_eq(template.render(t, {"a": 1})?, "-$1,234.50 1,234.5 50% items item Thursday 17 December, Thu Dec")
+  let fr = template.Options(locale: "fr-FR", money_format: "%s EUR", decimal_mark: ".", group_mark: "'")
+  let f = template.compile_with("t", '{{ money(1234.5) }} {{ percent(1) }}', fr)?
+  assert_eq(template.render(f, {"a": 1})?, "1&#039;234.50 EUR 100 %")
+}
+
+fn test_dates() -> ! {
+  assert_eq(r('{{ date("2026-12-17T14:30:00Z", "dddd D MMMM YYYY [à] HH:mm") }}|{{ date(1797517800) }}|{{ date("2026-07-01", "ddd D MMM") }}|{{ format_date("2026-12-17T09:05:00-05:00", "H[h]mm") }}', D), "jeudi 17 décembre 2026 à 14:30|2026-12-17|mer. 1 juil.|9h05")
+  let zoned = template.compile_with("t", '{{ date("2026-12-17T14:30:00Z", "YYYY-MM-DD HH:mm z") }} {{ date("2026-12-17", "D MMMM") }} {{ date(0, "[Le] D") }} {{ date("2026-01-01", "[unclosed") }}', template.Options(zone: "America/Montreal"))?
+  assert_eq(template.render(zoned, {"a": 1})?, "2026-12-17 09:30 EST 17 décembre Le 31 unclosed")
+  assert(fails('{{ date("hier") }}', D).contains("isn't a date"), "text")
+  assert(fails('{{ date([1]) }}', D).contains("must be text or a timestamp"), "list")
+  assert(fails('{{ date(99999999999) }}', D).contains("out of range"), "range")
+  assert(r('{{ date(now(), "YYYY") }}', D)?.len() == 4, "now")
+  let montreal = template.compile_with("t", '{{ now() }}', template.Options(zone: "America/Montreal"))?
+  assert(template.render(montreal, {"a": 1})?.contains("-0"), "now in Montreal")
+}
+
+// A function of yours: hello(name) → "Bonjour, name".
+fn hello(args: List[jsonvalue.Value]) -> jsonvalue.Value! {
+  if args.len() != 1 {
+    return Invalid("hello takes a name", {"args": "{args.len()}"})
+  }
+  jsonvalue.string("Bonjour, " + (args[0].as_string() ?? "?"))
+}
+
+fn test_your_functions() -> ! {
+  let e = template.engine()
+    .with_function("hello", hello)
+    .with_function("upper", fn(args: List[jsonvalue.Value]) -> jsonvalue.Value! { jsonvalue.string("mine") })
+    .add("t", '{{ hello($name) }} {{ $name | hello }} {{ upper("x") }}')?
+  assert_eq(e.render("t", {"name": "<Léa>"})?, "Bonjour, &lt;Léa&gt; Bonjour, &lt;Léa&gt; mine")
+  let bad = template.engine().with_function("hello", hello).add("t", '{{ hello() }}')?
+  assert_eq(bad.render("t", {"name": "x"}) catch e { e.message }, "hello takes a name")
+  let other = template.engine().with_function("hello", hello).compile("t", '{{ hello("a") }}')?
+  assert((template.engine().render_template(other, jsonvalue.empty_object()) catch e { e.message }).contains("this engine doesn't have it"), "missing")
+}

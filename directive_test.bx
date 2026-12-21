@@ -1,0 +1,158 @@
+/*
+  directive_test.bx: @if and its kin, loops, @switch, @set, whitespace.
+*/
+
+import jsonvalue
+import template
+
+fn r(src: String, data: String) -> String! {
+  template.render_value(template.compile(src), jsonvalue.parse(data))
+}
+
+fn fails(src: String, data: String) -> String {
+  match r(src, data) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+let D = '{"n": 2, "items": ["a", "b", "c"], "prices": {"latte": 5, "thé": 3}, "empty": [], "none": null, "grid": [[1, 2], [3]], "name": "Léa"}'
+
+fn test_if_elseif_else() -> ! {
+  let t = '@if ($n == 1) un @elseif ($n == 2) deux @elseif ($n == 3) trois @else beaucoup @endif'
+  assert_eq(r(t, '{"n": 1}'), " un ")
+  assert_eq(r(t, '{"n": 2}'), " deux ")
+  assert_eq(r(t, '{"n": 9}'), " beaucoup ")
+  assert_eq(r('@if($n > 5) grand @endif.', D), ".")
+  assert_eq(r('@unless ($n > 5) petit @else grand @endunless', D), " petit ")
+  assert_eq(r('@isset($name) oui @endisset @isset($nope, $name) non @else ok @endisset', D), " oui   ok ")
+  assert_eq(r('@empty($empty) vide @endempty @empty($items) x @endempty', D), " vide  ")
+}
+
+fn test_foreach_and_loop() -> ! {
+  assert_eq(r('@foreach ($items as $i){{ $i }}@endforeach', D), "abc")
+  assert_eq(r('@foreach ($prices as $k => $v){{ $k }}={{ $v }};@endforeach', D), "latte=5;thé=3;")
+  assert_eq(r('@foreach ($items as $k => $v){{ $k }}{{ $v }}@endforeach', D), "0a1b2c")
+  let l = '@foreach ($items as $i){{ $loop->index }}{{ $loop->iteration }}{{ $loop->remaining }}{{ $loop->count }}{{ $loop->first ? "F" : "" }}{{ $loop->last ? "L" : "" }}{{ $loop->even ? "E" : "O" }}{{ $loop->odd ? "o" : "e" }}{{ $loop->depth }}|@endforeach'
+  assert_eq(r(l, D), "0123FOo1|1213Ee1|2303LOo1|")
+  let nested = '@foreach ($grid as $row)@foreach ($row as $c){{ $loop->depth }}{{ $loop->parent->index }}{{ $c }} @endforeach@endforeach'
+  assert_eq(r(nested, D), "201 202 213 ")
+  assert_eq(r('@foreach ($none as $i) x @endforeach.', D), ".")
+  assert(fails('@foreach ($n as $i) x @endforeach', D).contains("@foreach needs a list"), "number")
+  assert(fails('@foreach (x)@endforeach', D).contains("is written @foreach"), "no as")
+  assert(fails('@foreach ($items as $1x)@endforeach', D).contains("expected a variable name"), "name")
+  assert(fails('@foreach ($items as $i)', D).contains("@foreach is never closed: endforeach is missing"), "unclosed")
+}
+
+fn test_forelse() -> ! {
+  let t = '@forelse ($list as $i){{ $i }}@empty rien @endforelse'
+  assert_eq(r(t, '{"list": [1, 2]}'), "12")
+  assert_eq(r(t, '{"list": []}'), " rien ")
+  assert_eq(r('@forelse ($list as $i)@empty($i)e @endempty{{ $i }}@endforelse', '{"list": [0, 1]}'), "e 01")
+}
+
+fn test_break_and_continue() -> ! {
+  assert_eq(r('@foreach ($items as $i)@if ($i == "b") @continue @endif{{ $i }}@endforeach', D), "a c")
+  assert_eq(r('@foreach ($items as $i)@break($i == "c"){{ $i }}@endforeach', D), "ab")
+  assert_eq(r('@foreach ($items as $i)@continue($i == "a"){{ $i }}@endforeach', D), "bc")
+  assert_eq(r('@foreach ($items as $i){{ $i }}@break@endforeach', D), "a")
+  assert_eq(r('@foreach ($grid as $row)[@foreach ($row as $c){{ $c }}@break(2)@endforeach]@endforeach.', D), "[1.")
+  assert_eq(r('@foreach ($grid as $row)[@foreach ($row as $c){{ $c }}@continue(2)@endforeach]@endforeach.', D), "[1[3.")
+  assert(fails('@break(0)', D).contains("level of 1 or more"), "level")
+  assert_eq(r('a @break b', D), "a ")
+}
+
+fn test_for_while_and_set() -> ! {
+  assert_eq(r('@for ($i = 0; $i < 3; $i++){{ $i }}@endfor', D), "012")
+  assert_eq(r('@for ($i = 10, $j = 0; $i > 0; $i -= 4, $j++){{ $i }}:{{ $j }} @endfor', D), "10:0 6:1 2:2 ")
+  assert_eq(r('@for ($i = 0; $i < 5; ++$i)@continue($i == 1)@break($i == 3){{ $i }}@endfor', D), "02")
+  assert_eq(r('@set($k = 3)@while ($k > 0){{ $k }}@set($k--)@endwhile', D), "321")
+  assert_eq(r('@set($s = "a")@set($s .= "b", $s ~= "c")@set($m = 2)@set($m *= 5)@set($m /= 2){{ $s }}{{ $m }}@set(--$m){{ $m }}', D), "abc54")
+  assert_eq(r('@set($t = 0)@foreach ($items as $i)@set($t += 1)@endforeach{{ $t }}', D), "3")
+  assert_eq(r('@foreach ($grid as $row)@for ($i = 0; $i < 9; $i++)@break(2)@endfor@endforeach.', D), ".")
+  assert_eq(r('@foreach ($grid as $row)@while (true)@continue(2)@endwhile@endforeach.', D), ".")
+  assert(fails('@for ($i = 0)@endfor', D).contains("@for is written"), "for")
+  assert(fails('@set', D).contains("needs an assignment"), "set")
+  assert(fails('@set(1 = 2)', D).contains("expected a variable to set"), "set name")
+  assert(fails('@set($a == 2)', D).contains("expected =, +="), "set op")
+  assert(fails('@set($a++ x)', D).contains("unexpected text after a++"), "set extra")
+  assert(fails('@set($a += 1)', D).contains("$a is not defined"), "set missing")
+}
+
+fn test_loop_limits() {
+  let o = template.Options(max_loop: 2)
+  match template.compile_with("t", '@foreach ($items as $i) x @endforeach', o) {
+    ok(t) -> assert((template.render(t, {"items": [1, 2, 3]}) catch e { e.message }).contains("more than max_loop (2)"), "foreach")
+    err(_) -> assert(false, "compile")
+  }
+  match template.compile_with("t", '@while (true) x @endwhile', o) {
+    ok(t) -> assert((template.render(t, {"items": [1]}) catch e { e.message }).contains("went past max_loop (2)"), "while")
+    err(_) -> assert(false, "compile")
+  }
+  let small = template.Options(max_output: 5)
+  match template.compile_with("t", '@foreach ($items as $i) xx @endforeach', small) {
+    ok(t) -> assert((template.render(t, {"items": [1, 2, 3]}) catch e { e.message }).contains("over 5 bytes"), "size")
+    err(_) -> assert(false, "compile")
+  }
+  match template.compile_with("t", '@for ($i = 0; $i < 9; $i++) xx @endfor', small) {
+    ok(t) -> assert((template.render(t, {"items": [1]}) catch e { e.message }).contains("over 5 bytes"), "for size")
+    err(_) -> assert(false, "compile")
+  }
+}
+
+fn test_switch() -> ! {
+  let t = "@switch($n)\n  @case(1) un @break\n  @case(2) deux\n  @case(3) trois @break\n  @default autre\n@endswitch"
+  assert_eq(r(t, '{"n": 1}'), " un ")
+  assert_eq(r(t, '{"n": 2}'), " deux\n   trois ")
+  assert_eq(r(t, '{"n": 7}'), " autre\n")
+  assert_eq(r('@switch($n) @case(1) x @endswitch.', '{"n": 5}'), ".")
+  let in_loop = '@foreach ($items as $i)@switch($i) @case("a") A @continue @case("b") B @break(2) @endswitch{{ $i }}@endforeach'
+  assert_eq(r(in_loop, D), " A  B ")
+  assert(fails('@switch($n) x @case(1) @endswitch', D).contains("only @case and @default"), "text")
+  assert(fails('@switch($n)', D).contains("@switch is never closed"), "unclosed")
+}
+
+fn test_attribute_directives() -> ! {
+  assert_eq(r('<p @class([\'p-4\', \'bold\' => $n > 1, \'gone\' => false])>', D), '<p class="p-4 bold">')
+  assert_eq(r('<p @class([\'a\', \'b\'])>', D), '<p class="a b">')
+  assert_eq(r('<p @style([\'color: red\', \'margin: 0;\' => true, \'x: y\' => false])>', D), '<p style="color: red; margin: 0;">')
+  assert_eq(r('<input @checked($n == 2) @disabled(false) @selected(1) @readonly(1) @required(0)>', D), "<input checked  selected readonly >")
+  assert_eq(r('<script>var d = @json($prices); var e = @json([\'a\' => "</b\'>"], JSON_PRETTY_PRINT);</script>', D), '<script>var d = {"latte":5,"thé":3}; var e = {' + "\n" + '    "a": "\\u003c/b\\u0027\\u003e"' + "\n};</script>")
+}
+
+fn test_newlines_after_directives_go_as_in_blade() -> ! {
+  let t = "@if (true)\n" + 'oui {{ 1 }}' + "\n@endif\nfin"
+  assert_eq(r(t, D), "oui 1\nfin")
+  assert_eq(r("@if (true)\r\nA\r\n @endif\r\n", D), "A\r\n ")
+  assert_eq(r("@if (true)  x @endif", D), "  x ")
+}
+
+fn test_trim_lines() -> ! {
+  let o = template.Options(trim_lines: true)
+  let src = "<ul>\n  @foreach ($items as $i)\n  <li>" + '{{ $i }}' + "</li>\n  @endforeach\n  " + '{{-- note --}}' + "\n</ul>\n@if (true) x @endif\nend  @if(true) y @endif\n"
+  let t = template.compile_with("t", src, o)?
+  assert_eq(template.render(t, {"items": ["a", "b"]})?, "<ul>\n  <li>a</li>\n  <li>b</li>\n</ul>\n x end   y ")
+  let crlf = template.compile_with("t", "  @if (true)\r\nA\r\n  @endif", o)?
+  assert_eq(template.render(crlf, {"items": [1]})?, "A\r\n")
+  let tail = template.compile_with("t", "@if (true)  \nA @endif  x", o)?
+  assert_eq(template.render(tail, {"items": [1]})?, "A   x")
+}
+
+fn test_verbatim() -> ! {
+  assert_eq(r('a @verbatim {{ $x }} @if @endverbatim b', D), 'a  {{ $x }} @if  b')
+  assert(fails('@verbatim x', D).contains("never closed with @endverbatim"), "unclosed")
+  let o = template.Options(trim_lines: true)
+  let t = template.compile_with("t", "x\n@verbatim\n" + '{{ y }}' + "\n@endverbatim\nz", o)?
+  assert_eq(template.render(t, {"a": 1})?, "x\n" + '{{ y }}' + "\nz")
+}
+
+fn test_refused_and_stray_directives() {
+  assert(fails('@php echo 1; @endphp', D).contains("@php isn't supported"), "php")
+  assert(fails('@csrf', D).contains("@csrf isn't supported"), "csrf")
+  assert(fails('@endif', D).contains("@endif without the directive that opens it"), "stray")
+  assert(fails('@if (x', D).contains("the ( after @if is never closed"), "paren")
+  assert(fails('@if', D).contains("@if needs one value"), "args")
+  assert(fails('@if (1) x', D).contains("@if is never closed: elseif else endif is missing"), "unclosed")
+  assert(fails('@extends("a")@extends("b")', D).contains("only one layout"), "two layouts")
+  assert(fails('@if (1) @extends("a") @endif', D).contains("@extends belongs at the top"), "nested extends")
+}

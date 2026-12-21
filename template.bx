@@ -1,0 +1,4712 @@
+/*
+  template: Blade templates for BinX, for emails, SMS and pages.
+
+    import template
+
+    let t = template.compile("Bonjour {{ $name }}, votre commande pour {{ $order.city }} est prête.")?
+    print(template.render(t, {"name": "Léa", "order": {"city": "Laval"}})?)
+
+  The syntax is Laravel's Blade: {{ }} escaped, {!! !!} raw, {{-- --}}
+  comments, @if, @foreach with $loop, @include, @extends and @section,
+  components (<x-alert> and @component), @switch, @json, @verbatim.
+  Expressions read Blade's PHP ($order->city, $order['city']) and plain
+  names with dots (order.city), with a fixed set of safe functions and
+  filters (upper, date, money, ...). Nothing in a template runs code or
+  reads files: other templates come through a loader you give.
+
+  Compile once, render many: a Template holds the parsed tree, and an
+  Engine holds templates by name, the loader, your functions and the
+  options.
+
+  Contents:
+    - settings: Options
+    - the engine
+    - loaders
+    - the tree
+    - reading templates: scan
+    - reading templates: parse
+    - expressions
+    - functions: names
+    - rendering
+    - evaluating expressions
+    - values
+    - functions
+    - text helpers
+    - numbers and dates
+    - HTML and SMS
+    - failures
+*/
+
+import fs
+import jsonvalue
+import time
+
+// ================================================================ settings: Options
+
+/*
+  How templates are read and written. Every field has a default; set
+  the ones you need: template.Options(mode: "text", missing: "empty").
+*/
+type Options {
+  // "html" escapes {{ }} for HTML; "text" writes values as they are
+  // (plain-text emails); "sms" writes them as they are, then turns the
+  // whole message into SMS-friendly plain text (see sms_text).
+  mode: String = "html"
+
+  // A variable or key that isn't there: "error" fails the render with
+  // the template, line and column; "empty" writes nothing for it.
+  missing: String = "error"
+
+  // Templates inside templates (@include, @extends, components) at most
+  // this deep: a template that includes itself stops here.
+  max_depth: Int = 32
+
+  // One loop (@foreach, @for, @while) at most this many turns.
+  max_loop: Int = 100000
+
+  // The rendered text at most this many bytes (0: no limit).
+  max_output: Int = 10485760
+
+  // A directive alone on its line (@if, @endforeach, {{-- --}}, ...)
+  // takes its whole line away, indentation and newline included. Off,
+  // it works as in Blade: only the newline right after a directive goes.
+  trim_lines: Bool = false
+
+  // Read <x-name> component tags. Off, they are plain text.
+  components: Bool = true
+
+  // The delimiters. Comments are the echo ones with "--" inside:
+  // {{-- --}}.
+  echo_open: String = '{{'
+  echo_close: String = '}}'
+  raw_open: String = '{!!'
+  raw_close: String = '!!}'
+
+  // Numbers, money and dates: "fr-CA" (1 234,56 $, 17 décembre),
+  // "en-CA" ($1,234.56), "en-US" or "fr-FR" (1 234,56 €).
+  locale: String = "fr-CA"
+
+  // Override the locale's marks: "," and " " in fr-CA.
+  decimal_mark: String? = none
+  group_mark: String? = none
+
+  // Override the locale's money pattern, where %s is the number:
+  // "%s $" in fr-CA, "$%s" in en-CA.
+  money_format: String? = none
+
+  // Dates with a time are shown in this zone ("America/Montreal");
+  // "" keeps the offset they were written with.
+  zone: String = ""
+
+  // The layout date() uses when none is given (Moment.js tokens).
+  date_format: String = "YYYY-MM-DD"
+
+  // SMS mode: replace characters outside the GSM-7 alphabet with close
+  // ones (ê → e, « → ", ’ → ') so a message stays at 160 characters.
+  sms_gsm7: Bool = true
+
+  // SMS mode: remove HTML tags (<br> and </p> become line breaks).
+  sms_strip_tags: Bool = true
+}
+
+// ================================================================ the engine
+
+/*
+  Templates by name, with what renders them: the options, the loader
+  for templates not added yet, and your functions. Build it once and
+  keep it; each method gives a new Engine.
+
+    let e = template.engine()
+      .with_loader(template.folder("views"))
+      .with_function("greet", greet)
+      .load("emails.order")?
+    let html = e.render("emails.order", order)?
+*/
+type Engine {
+  options: Options
+  loader: fn(String) -> String!
+  functions: Map[String, fn(List[jsonvalue.Value]) -> jsonvalue.Value!]
+  templates: Map[String, Template]
+  zone: time.Zone?
+  has_loader: Bool
+
+  // The same engine with other options (Invalid when one is wrong,
+  // NotFound when the zone is unknown). Set them before adding
+  // templates: the delimiters are used when a template is read.
+  fn with_options(self, o: Options) -> Engine! {
+    check_options(o)
+    var e = self
+    e.options = o
+    e.zone = none
+    if o.zone != "" {
+      e.zone = time.zone(o.zone)
+    }
+    e
+  }
+
+  // Where templates not added by hand come from: template.folder(dir),
+  // template.from_map(m), or your own fn(String) -> String!.
+  fn with_loader(self, loader: fn(String) -> String!) -> Engine {
+    var e = self
+    e.loader = loader
+    e.has_loader = true
+    e
+  }
+
+  /*
+    A function templates can call, as name(...), x | name(...) or
+    $x->name(...). It gets the values and gives one; a failure stops the
+    render. Yours win over the built-in ones of the same name. Add
+    functions before templates: names are checked when a template is read.
+  */
+  fn with_function(self, name: String, f: fn(List[jsonvalue.Value]) -> jsonvalue.Value!) -> Engine {
+    var e = self
+    e.functions[name] = f
+    e
+  }
+
+  // Reads a template from text and keeps it under `name`, with every
+  // template it names (@include, @extends, components) that the loader has.
+  fn add(self, name: String, source: String) -> Engine! {
+    let t = compile_in(self, name, source)
+    var e = self
+    e.templates[name] = t
+    e.preload(t.deps)
+  }
+
+  // Reads the template `name` through the loader, and what it names.
+  fn load(self, name: String) -> Engine! {
+    let l = self.loader
+    let source = l(name)
+    self.add(name, source)
+  }
+
+  // Loads the templates in `names` that the engine doesn't have yet;
+  // ones the loader doesn't find are left for render time.
+  private fn preload(self, names: List[String]) -> Engine! {
+    var e = self
+    for n in names {
+      if not e.templates.has(n) and e.has_loader {
+        let l = e.loader
+        let found = l(n) catch NotFound {
+          continue
+        }
+        e = e.add(n, found)
+      }
+    }
+    e
+  }
+
+  // A template the engine has, or the loader finds (NotFound otherwise).
+  fn get(self, name: String) -> Template! {
+    match self.templates[name] {
+      some(t) -> t
+      none -> {
+        if not self.has_loader {
+          return NotFound("there is no template \"{name}\"")
+        }
+        let l = self.loader
+        compile_in(self, name, l(name))
+      }
+    }
+  }
+
+  // Reads a template from text with this engine's options and functions,
+  // without keeping it.
+  fn compile(self, name: String, source: String) -> Template! {
+    compile_in(self, name, source)
+  }
+
+  // Renders the template `name` with `data`: any value that is a JSON
+  // object (a type of yours, a Map, ...).
+  fn render(self, name: String, data: Json) -> String! {
+    self.render_value(name, jsonvalue.parse(data))
+  }
+
+  // The same, with the data as a jsonvalue tree.
+  fn render_value(self, name: String, data: jsonvalue.Value) -> String! {
+    render_top(self, self.get(name), data)
+  }
+
+  // Renders a template that isn't kept in the engine.
+  fn render_template(self, t: Template, data: jsonvalue.Value) -> String! {
+    render_top(self, t, data)
+  }
+}
+
+// An engine with the default options, no loader and no functions of yours.
+fn engine() -> Engine {
+  let none_found = fn(name: String) -> String! {
+    return NotFound("there is no template \"{name}\": the engine has no loader")
+  }
+  Engine(Options(), none_found, {}, {}, none, false)
+}
+
+// An engine with these options (see Engine.with_options).
+fn engine_with(o: Options) -> Engine! {
+  engine().with_options(o)
+}
+
+/*
+  A template read once, to render many times. `deps` lists the templates
+  it names with a fixed name, for the engine to load beforehand.
+*/
+type Template {
+  name: String
+  source: String
+  nodes: List[Node]
+  layout: Expr?
+  deps: List[String]
+  options: Options
+}
+
+// Reads a template with the default options.
+fn compile(source: String) -> Template! {
+  compile_in(engine(), "template", source)
+}
+
+// Reads a template with these options; `name` is used in failures.
+fn compile_with(name: String, source: String, o: Options) -> Template! {
+  compile_in(engine_with(o), name, source)
+}
+
+// Renders a template with `data` (an object: a type, a Map, ...), with
+// the options it was read with and no other templates.
+fn render(t: Template, data: Json) -> String! {
+  render_value(t, jsonvalue.parse(data))
+}
+
+// The same, with the data as a jsonvalue tree.
+fn render_value(t: Template, data: jsonvalue.Value) -> String! {
+  render_top(engine_with(t.options), t, data)
+}
+
+// Reads and renders in one step (the template is read every time: for
+// repeated use, compile once).
+fn render_string(source: String, data: Json) -> String! {
+  render_value(compile(source), jsonvalue.parse(data))
+}
+
+// Fails when an option has a value it doesn't know.
+private fn check_options(o: Options) -> ! {
+  if o.mode != "html" and o.mode != "text" and o.mode != "sms" {
+    return Invalid("mode must be \"html\", \"text\" or \"sms\", not \"{o.mode}\"", {"mode": o.mode})
+  }
+  if o.missing != "error" and o.missing != "empty" {
+    return Invalid("missing must be \"error\" or \"empty\", not \"{o.missing}\"", {"missing": o.missing})
+  }
+  if locale_index(o.locale) < 0 {
+    return Invalid("unknown locale \"{o.locale}\": fr-CA, en-CA, en-US or fr-FR", {"locale": o.locale})
+  }
+  if o.echo_open == "" or o.echo_close == "" or o.raw_open == "" or o.raw_close == "" {
+    return Invalid("the delimiters can't be empty", {"delimiters": "empty"})
+  }
+}
+
+// ================================================================ loaders
+
+/*
+  Templates from files under `dir`, Blade's way: "emails.order" is
+  dir/emails/order.blade.php (or .blade). Names that leave the folder
+  (.., /, \, ~) are refused with Invalid; a missing file is NotFound.
+*/
+fn folder(dir: String) -> fn(String) -> String! {
+  folder_with(dir, [".blade.php", ".blade"])
+}
+
+// The same, trying these endings in order ([".blade.php"], [".txt", ".html"], [""]).
+fn folder_with(dir: String, endings: List[String]) -> fn(String) -> String! {
+  fn(name: String) -> String! {
+    let rel = file_of(name)
+    for end in endings {
+      let path = "{dir}/{rel}{end}"
+      if fs.exists(path) and not fs.is_dir(path) {
+        return fs.read(path)
+      }
+    }
+    NotFound("there is no template \"{name}\" in {dir}")
+  }
+}
+
+// Templates from a Map of name to text: for tests, and templates kept in
+// a database.
+fn from_map(m: Map[String, String]) -> fn(String) -> String! {
+  fn(name: String) -> String! {
+    match m[name] {
+      some(s) -> s
+      none -> NotFound("there is no template \"{name}\"")
+    }
+  }
+}
+
+// A template name as a path under the folder: dots are folders.
+private fn file_of(name: String) -> String! {
+  let bad = name == "" or name.contains("..") or name.contains("\\") or name.contains("\0")
+  if bad or name.starts_with("/") or name.starts_with("~") or name.starts_with(".") {
+    return Invalid("the template name \"{name}\" isn't allowed: it would leave the folder", {"name": name})
+  }
+  let rel = name.replace(".", "/")
+  if rel.contains("//") or rel.ends_with("/") {
+    return Invalid("the template name \"{name}\" isn't allowed", {"name": name})
+  }
+  rel
+}
+
+// ================================================================ the tree
+
+// A piece of a template, as read.
+enum Node {
+  Text(s: String)
+  Echo(e: Expr, raw: Bool, at: Int)
+  When(arms: List[Arm], other: List[Node])
+  Each(on: Loop, body: List[Node], empty: List[Node])
+  Count(init: List[Assign], cond: Expr, step: List[Assign], body: List[Node], at: Int)
+  Repeat(cond: Expr, body: List[Node], at: Int)
+  Jump(cont: Bool, cond: Expr?, levels: Int)
+  Choose(subject: Expr, arms: List[Arm], fallback: Int)
+  Include(kind: Int, args: List[Expr], at: Int)
+  Define(name: Expr, body: List[Node], how: Int)
+  Push(name: Expr, body: List[Node], front: Bool)
+  Component(name: Expr, data: Expr?, attrs: List[Attr], body: List[Node], at: Int)
+  Slot(name: Expr, body: List[Node], at: Int)
+  Props(e: Expr, at: Int)
+  Set(assigns: List[Assign])
+  Extends(name: Expr, at: Int)
+}
+
+// A condition and what it shows (@if, @elseif, @case).
+type Arm {
+  cond: Expr
+  body: List[Node]
+}
+
+// What a @foreach walks: the list, its variable names, and whether the
+// body reads $loop (it's only built when it does).
+type Loop {
+  src: Expr
+  key: String
+  val: String
+  forelse: Bool
+  uses_loop: Bool
+  at: Int
+}
+
+// $i = 0, $i += 2, $i++ (in @for and @set).
+type Assign {
+  name: String
+  op: Int
+  value: Expr
+  at: Int
+}
+
+// A component's attribute: type="error", :message="$msg", or disabled.
+type Attr {
+  name: String
+  value: Expr
+}
+
+// An expression inside {{ }} or a directive's parentheses.
+enum Expr {
+  Lit(v: jsonvalue.Value)
+  Var(name: String, at: Int)
+  Get(target: Expr, key: Expr, soft: Bool, at: Int)
+  Call(id: Int, name: String, args: List[Expr], at: Int)
+  Not(e: Expr)
+  Neg(e: Expr, at: Int)
+  Op(op: Int, l: Expr, r: Expr, at: Int)
+  Pick(c: Expr, a: Expr, b: Expr)
+  ListOf(items: List[Expr])
+  MapOf(keys: List[Expr], vals: List[Expr])
+}
+
+// Operators.
+let OR = 1
+let AND = 2
+let EQ = 3
+let NE = 4
+let SAME = 5
+let NOT_SAME = 6
+let LT = 7
+let LE = 8
+let GT = 9
+let GE = 10
+let IN = 11
+let NOT_IN = 12
+let CAT = 13
+let ADD = 14
+let SUB = 15
+let MUL = 16
+let DIV = 17
+let MOD = 18
+let COALESCE = 19
+let ELVIS = 20
+let SET = 21
+
+// @include and its kin.
+let INCLUDE = 1
+let INCLUDE_IF = 2
+let INCLUDE_WHEN = 3
+let INCLUDE_UNLESS = 4
+let INCLUDE_FIRST = 5
+let EACH = 6
+
+// How a @section ends.
+let END = 1
+let SHOW = 2
+let APPEND = 3
+let OVERWRITE = 4
+
+// ================================================================ reading templates: scan
+
+// Token kinds.
+let T_TEXT = 0
+let T_ECHO = 1
+let T_RAW = 2
+let T_DIR = 3
+let T_OPEN = 4
+let T_CLOSE = 5
+
+/*
+  A piece of the source: text, an echo (its expression is src[a, b)), a
+  directive (its arguments are src[a, b) when `args`), or a component
+  tag with its attributes.
+*/
+type Tok {
+  kind: Int
+  text: String
+  a: Int = 0
+  b: Int = 0
+  args: Bool = false
+  at: Int
+  attrs: List[RawAttr] = []
+  closed: Bool = false
+}
+
+// An attribute as written: its value is src[a, b).
+type RawAttr {
+  name: String
+  a: Int
+  b: Int
+  bare: Bool
+}
+
+// What the reader carries: the template's name and text, and the options.
+type Src {
+  name: String
+  s: String
+  n: Int
+  o: Options
+}
+
+// Is `word` at `i` in the text?
+private fn at_word(s: String, i: Int, word: String) -> Bool {
+  if i + word.len() > s.len() {
+    return false
+  }
+  for k in 0..word.len() {
+    if s.byte(i + k) != word.byte(k) {
+      return false
+    }
+  }
+  true
+}
+
+private fn is_ident(c: Int) -> Bool {
+  c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95
+}
+
+private fn is_space(c: Int) -> Bool {
+  c == 32 or c == 9 or c == 10 or c == 13
+}
+
+/*
+  Where `close` is, from `i`, skipping quoted strings (so {{ '}}' }}
+  works); -1 when it never comes.
+*/
+private fn find_close(s: String, i: Int, close: String) -> Int {
+  var k = i
+  let n = s.len()
+  while k < n {
+    let c = s.byte(k)
+    if c == 39 or c == 34 {
+      k = string_end(s, k)
+    } else if at_word(s, k, close) {
+      return k
+    } else {
+      k += 1
+    }
+  }
+  -1
+}
+
+// The position after the string literal starting at `i` (or the end).
+private fn string_end(s: String, i: Int) -> Int {
+  let q = s.byte(i)
+  var k = i + 1
+  while k < s.len() {
+    let c = s.byte(k)
+    if c == 92 {
+      k += 2
+    } else if c == q {
+      return k + 1
+    } else {
+      k += 1
+    }
+  }
+  s.len()
+}
+
+// The position of the ")" matching the "(" at `i`, or -1.
+private fn paren_end(s: String, i: Int) -> Int {
+  var depth = 0
+  var k = i
+  while k < s.len() {
+    let c = s.byte(k)
+    if c == 39 or c == 34 {
+      k = string_end(s, k)
+      continue
+    }
+    if c == 40 {
+      depth += 1
+    } else if c == 41 {
+      depth -= 1
+      if depth == 0 {
+        return k
+      }
+    }
+    k += 1
+  }
+  -1
+}
+
+let DIRECTIVES = " if elseif else endif unless endunless isset endisset empty endempty foreach endforeach forelse endforelse for endfor while endwhile break continue switch case default endswitch include includeIf includeWhen includeUnless includeFirst each extends section endsection stop show append overwrite yield parent hasSection sectionMissing component endcomponent slot endslot props push endpush prepend endprepend stack json class style checked selected disabled readonly required verbatim endverbatim set "
+
+let REFUSED = " php endphp csrf method auth endauth guest endguest can endcan cannot endcannot env endenv production endproduction vite livewire inject use dd dump error enderror session endsession once endonce fragment endfragment lang choice aware pushOnce pushIf "
+
+// Blade's directives, and the ones refused because they run code or
+// need Laravel.
+private fn directive_kind(name: String) -> Int {
+  if name == "" {
+    return 0
+  }
+  if DIRECTIVES.contains(" {name} ") {
+    return 1
+  }
+  if REFUSED.contains(" {name} ") {
+    return 2
+  }
+  0
+}
+
+/*
+  Cuts the source into tokens. Text runs are kept as they are; comments
+  go; @{{ and @@ give the text without the @; @verbatim's content is text.
+*/
+private fn scan(sx: Src) -> List[Tok]! {
+  let s = sx.s
+  let n = sx.n
+  let o = sx.o
+  let comment_open = o.echo_open + "--"
+  let comment_close = "--" + o.echo_close
+  var toks: List[Tok] = []
+  var start = 0
+  var i = 0
+  while i < n {
+    let c = s.byte(i)
+    if c == o.echo_open.byte(0) and at_word(s, i, comment_open) {
+      let end = find_plain(s, i + comment_open.len(), comment_close)
+      if end < 0 {
+        return bad_toks(sx, i, "this comment is never closed with {comment_close}")
+      }
+      let after = end + comment_close.len()
+      let cut = standalone(sx, start, i, after)
+      toks = flush(toks, s, start, cut.left)
+      i = cut.right
+      start = i
+    } else if c == o.raw_open.byte(0) and at_word(s, i, o.raw_open) {
+      let a = i + o.raw_open.len()
+      let end = find_close(s, a, o.raw_close)
+      if end < 0 {
+        return bad_toks(sx, i, "{o.raw_open} is never closed with {o.raw_close}")
+      }
+      toks = flush(toks, s, start, i)
+      toks.push(Tok(kind: T_RAW, text: "", a: a, b: end, at: i))
+      i = end + o.raw_close.len()
+      start = i
+    } else if c == o.echo_open.byte(0) and at_word(s, i, o.echo_open) {
+      let a = i + o.echo_open.len()
+      let end = find_close(s, a, o.echo_close)
+      if end < 0 {
+        return bad_toks(sx, i, "{o.echo_open} is never closed with {o.echo_close}")
+      }
+      toks = flush(toks, s, start, i)
+      toks.push(Tok(kind: T_ECHO, text: "", a: a, b: end, at: i))
+      i = end + o.echo_close.len()
+      start = i
+    } else if c == 64 {
+      let got = at_sign(sx, toks, start, i)
+      toks = got.toks
+      start = got.start
+      i = got.i
+    } else if c == 60 and o.components and (at_word(s, i, "<x-") or at_word(s, i, "</x-")) {
+      let got = tag(sx, toks, start, i)
+      toks = got.toks
+      start = got.start
+      i = got.i
+    } else {
+      i += 1
+    }
+  }
+  flush(toks, s, start, n)
+}
+
+// Where `close` is from `i`, strings not skipped (comments), or -1.
+private fn find_plain(s: String, i: Int, close: String) -> Int {
+  var k = i
+  while k + close.len() <= s.len() {
+    if at_word(s, k, close) {
+      return k
+    }
+    k += 1
+  }
+  -1
+}
+
+// The tokens so far, the start of the pending text, and where to go on.
+type Scanned {
+  toks: List[Tok]
+  start: Int
+  i: Int
+}
+
+// The text between `start` and `end` as a token, when there is any.
+private fn flush(toks: List[Tok], s: String, start: Int, end: Int) -> List[Tok] {
+  if end <= start {
+    return toks
+  }
+  var t = toks
+  t.push(Tok(kind: T_TEXT, text: s.slice(start, end), at: start))
+  t
+}
+
+// Where the text before a directive ends, and where the text after it starts.
+type Cut {
+  left: Int
+  right: Int
+}
+
+/*
+  What a directive (from `i` to `after`) takes away around it: with
+  trim_lines and the directive alone on its line, the indentation before
+  it and the line break after it; otherwise nothing.
+*/
+private fn standalone(sx: Src, start: Int, i: Int, after: Int) -> Cut {
+  if not sx.o.trim_lines {
+    return Cut(i, after)
+  }
+  let s = sx.s
+  var j = i
+  while j > start and (s.byte(j - 1) == 32 or s.byte(j - 1) == 9) {
+    j -= 1
+  }
+  let left_ok = j == 0 or s.byte(j - 1) == 10
+  var k = after
+  while k < sx.n and (s.byte(k) == 32 or s.byte(k) == 9) {
+    k += 1
+  }
+  if not left_ok {
+    return Cut(i, after)
+  }
+  if k >= sx.n {
+    return Cut(j, k)
+  }
+  if s.byte(k) == 10 {
+    return Cut(j, k + 1)
+  }
+  if s.byte(k) == 13 and k + 1 < sx.n and s.byte(k + 1) == 10 {
+    return Cut(j, k + 2)
+  }
+  Cut(i, after)
+}
+
+// After a directive, Blade drops the line break that follows it.
+private fn eat_newline(s: String, i: Int) -> Int {
+  if i < s.len() and s.byte(i) == 10 {
+    return i + 1
+  }
+  if i + 1 < s.len() and s.byte(i) == 13 and s.byte(i + 1) == 10 {
+    return i + 2
+  }
+  i
+}
+
+// An @ at `i`: an escape, a directive, or plain text (an email address:
+// an @ after a letter or digit starts no directive, except right after another one).
+private fn at_sign(sx: Src, toks: List[Tok], start: Int, i: Int) -> Scanned! {
+  let s = sx.s
+  let o = sx.o
+  if at_word(s, i + 1, o.echo_open) or at_word(s, i + 1, o.raw_open) {
+    let skip = if at_word(s, i + 1, o.raw_open) { o.raw_open.len() } else { o.echo_open.len() }
+    return Scanned(flush(toks, s, start, i), i + 1, i + 1 + skip)
+  }
+  if at_word(s, i + 1, "@") {
+    return Scanned(flush(toks, s, start, i), i + 1, i + 2)
+  }
+  let after_directive = start == i and toks.len() > 0 and toks[toks.len() - 1].kind == T_DIR
+  if i > 0 and (is_ident(s.byte(i - 1)) or s.byte(i - 1) == 46) and not after_directive {
+    return Scanned(toks, start, i + 1)
+  }
+  var k = i + 1
+  while k < sx.n and is_ident(s.byte(k)) {
+    k += 1
+  }
+  let name = s.slice(i + 1, k)
+  let kind = directive_kind(name)
+  if kind == 0 {
+    return Scanned(toks, start, k)
+  }
+  if kind == 2 {
+    return bad_scanned(sx, i, "@{name} isn't supported: templates can't run code or reach Laravel")
+  }
+  var p = k
+  while p < sx.n and (s.byte(p) == 32 or s.byte(p) == 9) {
+    p += 1
+  }
+  var t = Tok(kind: T_DIR, text: name, at: i)
+  var after = k
+  if p < sx.n and s.byte(p) == 40 {
+    let end = paren_end(s, p)
+    if end < 0 {
+      return bad_scanned(sx, p, "the ( after @{name} is never closed")
+    }
+    t.args = true
+    t.a = p + 1
+    t.b = end
+    after = end + 1
+  }
+  if name == "verbatim" {
+    return verbatim(sx, toks, start, i, after)
+  }
+  let cut = standalone(sx, start, i, after)
+  var out = flush(toks, s, start, cut.left)
+  out.push(t)
+  var next = cut.right
+  if next == after {
+    next = eat_newline(s, after)
+  }
+  Scanned(out, next, next)
+}
+
+// @verbatim ... @endverbatim: the text between, as written.
+private fn verbatim(sx: Src, toks: List[Tok], start: Int, i: Int, after: Int) -> Scanned! {
+  let end = find_plain(sx.s, after, "@endverbatim")
+  if end < 0 {
+    return bad_scanned(sx, i, "@verbatim is never closed with @endverbatim")
+  }
+  let cut = standalone(sx, start, i, after)
+  var out = flush(toks, sx.s, start, cut.left)
+  let close = standalone(sx, end, end, end + 12)
+  out = flush(out, sx.s, cut.right, close.left)
+  Scanned(out, close.right, close.right)
+}
+
+// A component tag at `i`: <x-name attr="..." :bound="$x">, </x-name> or <x-name />.
+private fn tag(sx: Src, toks: List[Tok], start: Int, i: Int) -> Scanned! {
+  let s = sx.s
+  let closing = s.byte(i + 1) == 47
+  var k = if closing { i + 4 } else { i + 3 }
+  let name_at = k
+  while k < sx.n and (is_ident(s.byte(k)) or s.byte(k) == 45 or s.byte(k) == 46 or s.byte(k) == 58) {
+    k += 1
+  }
+  let name = s.slice(name_at, k)
+  if name == "" {
+    return Scanned(toks, start, i + 1)
+  }
+  var t = Tok(kind: if closing { T_CLOSE } else { T_OPEN }, text: name, at: i)
+  var attrs: List[RawAttr] = []
+  while true {
+    while k < sx.n and is_space(s.byte(k)) {
+      k += 1
+    }
+    if k >= sx.n {
+      return bad_scanned(sx, i, "the tag <x-{name}> is never closed with >")
+    }
+    let c = s.byte(k)
+    if c == 62 {
+      k += 1
+      break
+    }
+    if c == 47 and at_word(s, k, "/>") {
+      t.closed = true
+      k += 2
+      break
+    }
+    let got = attribute(sx, k)
+    attrs.push(got.attr)
+    k = got.i
+  }
+  t.attrs = attrs
+  let cut = standalone(sx, start, i, k)
+  var out = flush(toks, s, start, cut.left)
+  out.push(t)
+  Scanned(out, cut.right, cut.right)
+}
+
+type GotAttr {
+  attr: RawAttr
+  i: Int
+}
+
+// One attribute from `k`: name, name="value" or name='value'.
+private fn attribute(sx: Src, k: Int) -> GotAttr! {
+  let s = sx.s
+  var j = k
+  while j < sx.n and not is_space(s.byte(j)) and s.byte(j) != 61 and s.byte(j) != 62 and not at_word(s, j, "/>") {
+    j += 1
+  }
+  let name = s.slice(k, j)
+  if name == "" {
+    return bad_attr(sx, k, "expected an attribute name")
+  }
+  if j >= sx.n or s.byte(j) != 61 {
+    return GotAttr(RawAttr(name, j, j, true), j)
+  }
+  let q = if j + 1 < sx.n { s.byte(j + 1) } else { 0 }
+  if q != 34 and q != 39 {
+    return bad_attr(sx, j + 1, "the value of {name} must be in quotes")
+  }
+  var e = j + 2
+  while e < sx.n and s.byte(e) != q {
+    e += 1
+  }
+  if e >= sx.n {
+    return bad_attr(sx, j + 1, "the value of {name} is never closed")
+  }
+  GotAttr(RawAttr(name, j + 2, e, false), e + 1)
+}
+
+// ================================================================ reading templates: parse
+
+// What the parser carries: the source, its tokens, and the names of
+// the functions it may call.
+type Px {
+  sx: Src
+  toks: List[Tok]
+  fns: Map[String, fn(List[jsonvalue.Value]) -> jsonvalue.Value!]
+}
+
+// Nodes read up to an ender (a directive in `enders`), and where it is.
+type Block {
+  nodes: List[Node]
+  i: Int
+  end: String
+}
+
+// The nodes one directive gave, and the token after it.
+type Built {
+  nodes: List[Node]
+  i: Int
+}
+
+// Reads a template: scan, parse, then note its layout and the templates it names.
+private fn compile_in(e: Engine, name: String, source: String) -> Template! {
+  let sx = Src(name, source, source.len(), e.options)
+  let px = Px(sx, scan(sx), e.functions)
+  let b = block(px, 0, "", "", 0)
+  var nodes: List[Node] = []
+  var layout: Expr? = none
+  for n in b.nodes {
+    match n {
+      Extends(x, at) -> {
+        match layout {
+          some(_) -> return bad_template(sx, at, "a template can @extends only one layout")
+          none -> layout = x
+        }
+      }
+      _ -> nodes.push(n)
+    }
+  }
+  var deps = deps_of(nodes, [])
+  match layout {
+    some(x) -> deps = add_name(deps, x)
+    none -> {}
+  }
+  Template(name, source, nodes, layout, deps, e.options)
+}
+
+/*
+  Reads nodes from token `i` until a directive named in `enders` (" endif
+  else "), which it gives back in `end`. `open` and `open_at` name what
+  is waiting to be closed, for the failure when the end never comes.
+*/
+private fn block(px: Px, i: Int, enders: String, open: String, open_at: Int) -> Block! {
+  var nodes: List[Node] = []
+  var k = i
+  let n = px.toks.len()
+  while k < n {
+    let t = px.toks[k]
+    if t.kind == T_TEXT {
+      nodes.push(Text(t.text))
+      k += 1
+    } else if t.kind == T_ECHO or t.kind == T_RAW {
+      nodes.push(Echo(expr_in(px, t.a, t.b), t.kind == T_RAW, t.at))
+      k += 1
+    } else if t.kind == T_CLOSE {
+      if enders.contains(" </{t.text}> ") {
+        return Block(nodes, k, "</{t.text}>")
+      }
+      return bad_block(px.sx, t.at, "</x-{t.text}> closes a tag that isn't open")
+    } else if t.kind == T_DIR and enders.contains(" {t.text} ") and not (t.text == "empty" and t.args) {
+      return Block(nodes, k, t.text)
+    } else {
+      let got = if t.kind == T_OPEN { component_tag(px, k) } else { directive(px, k) }
+      for x in got.nodes {
+        nodes.push(x)
+      }
+      k = got.i
+    }
+  }
+  if enders != "" {
+    return bad_block(px.sx, open_at, "{open} is never closed: {enders.trim()} is missing")
+  }
+  Block(nodes, k, "")
+}
+
+// One directive at token `i`.
+private fn directive(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  match t.text {
+    "if" -> if_chain(px, i, one_arg(px, t), "endif")
+    "unless" -> if_chain(px, i, Not(one_arg(px, t)), "endunless")
+    "isset" -> if_chain(px, i, call_of(px, "isset", args_of(px, t), t.at), "endisset")
+    "empty" -> if_chain(px, i, call_of(px, "empty", [one_arg(px, t)], t.at), "endempty")
+    "hasSection" -> if_chain(px, i, Call(F_HAS_SECTION, "hasSection", [one_arg(px, t)], t.at), "endif")
+    "sectionMissing" -> if_chain(px, i, Not(Call(F_HAS_SECTION, "sectionMissing", [one_arg(px, t)], t.at)), "endif")
+    "foreach" -> each(px, i, false)
+    "forelse" -> each(px, i, true)
+    "for" -> count(px, i)
+    "while" -> {
+      let cond = one_arg(px, t)
+      let b = block(px, i + 1, " endwhile ", "@while", t.at)
+      Built([Repeat(cond, b.nodes, t.at)], b.i + 1)
+    }
+    "break" -> jump(px, t, i, false)
+    "continue" -> jump(px, t, i, true)
+    "switch" -> switch(px, i)
+    "include" -> include(px, i, INCLUDE, 1, 2)
+    "includeIf" -> include(px, i, INCLUDE_IF, 1, 2)
+    "includeWhen" -> include(px, i, INCLUDE_WHEN, 2, 3)
+    "includeUnless" -> include(px, i, INCLUDE_UNLESS, 2, 3)
+    "includeFirst" -> include(px, i, INCLUDE_FIRST, 1, 2)
+    "each" -> include(px, i, EACH, 3, 4)
+    "extends" -> Built([Extends(one_arg(px, t), t.at)], i + 1)
+    "section" -> section(px, i)
+    "yield" -> echo_call(px, i, F_YIELD, "yield", args_of(px, t))
+    "parent" -> Built([Text(PARENT)], i + 1)
+    "stack" -> echo_call(px, i, F_STACK, "stack", [one_arg(px, t)])
+    "push" -> push(px, i, false, "endpush")
+    "prepend" -> push(px, i, true, "endprepend")
+    "component" -> component(px, i)
+    "slot" -> slot(px, i)
+    "props" -> Built([Props(one_arg(px, t), t.at)], i + 1)
+    "json" -> echo_call(px, i, F_JSON_HTML, "json", args_of(px, t))
+    "class" -> echo_call(px, i, F_CLASS, "class", [one_arg(px, t)])
+    "style" -> echo_call(px, i, F_STYLE, "style", [one_arg(px, t)])
+    "set" -> Built([Set(assigns(px, t.a, t.b, t))], i + 1)
+    _ -> flag(px, i)
+  }
+}
+
+// @checked(x), @selected(x), @disabled(x), @readonly(x), @required(x);
+// anything else here is an end or a middle without its start.
+private fn flag(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  if " checked selected disabled readonly required ".contains(" {t.text} ") {
+    return echo_call(px, i, F_FLAG, t.text, [Lit(jsonvalue.string(t.text)), one_arg(px, t)])
+  }
+  bad_built(px.sx, t.at, "@{t.text} without the directive that opens it")
+}
+
+// A directive written as an echo of an inner function.
+private fn echo_call(px: Px, i: Int, id: Int, name: String, args: List[Expr]) -> Built! {
+  let t = px.toks[i]
+  check_arity(px, id, name, args.len(), t.at)
+  Built([Echo(Call(id, name, args, t.at), false, t.at)], i + 1)
+}
+
+// The one argument a directive needs.
+private fn one_arg(px: Px, t: Tok) -> Expr! {
+  let args = args_of(px, t)
+  if args.len() != 1 {
+    return bad_expr(px.sx, t.at, "@{t.text} needs one value in its parentheses")
+  }
+  args[0]
+}
+
+// A directive's arguments: the expressions between its parentheses.
+private fn args_of(px: Px, t: Tok) -> List[Expr]! {
+  if not t.args {
+    return []
+  }
+  expr_list(px, t.a, t.b)
+}
+
+// @if (or @unless, @isset, ...) with its @elseif and @else, up to `close`.
+private fn if_chain(px: Px, i: Int, cond: Expr, close: String) -> Built! {
+  let t = px.toks[i]
+  let enders = " elseif else {close} "
+  var arms: List[Arm] = []
+  var c = cond
+  var b = block(px, i + 1, enders, "@{t.text}", t.at)
+  while b.end == "elseif" {
+    arms.push(Arm(c, b.nodes))
+    let et = px.toks[b.i]
+    c = one_arg(px, et)
+    b = block(px, b.i + 1, enders, "@{t.text}", t.at)
+  }
+  arms.push(Arm(c, b.nodes))
+  if b.end == "else" {
+    let other = block(px, b.i + 1, " {close} ", "@{t.text}", t.at)
+    return Built([When(arms, other.nodes)], other.i + 1)
+  }
+  Built([When(arms, [])], b.i + 1)
+}
+
+// @foreach ($items as $item) and @foreach ($items as $key => $item); @forelse.
+private fn each(px: Px, i: Int, forelse: Bool) -> Built! {
+  let t = px.toks[i]
+  let s = px.sx.s
+  let as_at = if t.args { find_as(s, t.a, t.b) } else { -1 }
+  if as_at < 0 {
+    return bad_built(px.sx, t.at, "@{t.text} is written @{t.text} ($items as $item)")
+  }
+  let src = expr_in(px, t.a, as_at)
+  let arrow = split_top(s, as_at + 4, t.b, "=>")
+  var key = ""
+  var val = ""
+  if arrow.len() == 0 {
+    val = var_name(px, as_at + 4, t.b)
+  } else {
+    key = var_name(px, as_at + 4, arrow[0])
+    val = var_name(px, arrow[0] + 2, t.b)
+  }
+  let close = if forelse { "endforelse" } else { "endforeach" }
+  let enders = if forelse { " empty endforelse " } else { " endforeach " }
+  let b = block(px, i + 1, enders, "@{t.text}", t.at)
+  var empty: List[Node] = []
+  var next = b.i + 1
+  if b.end == "empty" {
+    let e = block(px, b.i + 1, " {close} ", "@{t.text}", t.at)
+    empty = e.nodes
+    next = e.i + 1
+  }
+  let end_at = px.toks[b.i].at
+  let uses = s.slice(t.b, end_at).contains("loop")
+  Built([Each(Loop(src, key, val, forelse, uses, t.at), b.nodes, empty)], next)
+}
+
+// Where " as " is between a and b, outside strings and brackets, or -1.
+private fn find_as(s: String, a: Int, b: Int) -> Int {
+  let cuts = split_top(s, a, b, " as ")
+  if cuts.len() == 0 {
+    return -1
+  }
+  cuts[cuts.len() - 1]
+}
+
+/*
+  The positions of `sep` between a and b that are outside strings,
+  parentheses and brackets.
+*/
+private fn split_top(s: String, a: Int, b: Int, sep: String) -> List[Int] {
+  var out: List[Int] = []
+  var depth = 0
+  var k = a
+  while k < b {
+    let c = s.byte(k)
+    if c == 39 or c == 34 {
+      k = string_end(s, k)
+      continue
+    }
+    if c == 40 or c == 91 {
+      depth += 1
+    } else if c == 41 or c == 93 {
+      depth -= 1
+    } else if depth == 0 and k + sep.len() <= b and at_word(s, k, sep) {
+      out.push(k)
+      k += sep.len()
+      continue
+    }
+    k += 1
+  }
+  out
+}
+
+// A variable's name between a and b: $item or item.
+private fn var_name(px: Px, a: Int, b: Int) -> String! {
+  let s = px.sx.s
+  var i = skip_ws(s, a, b)
+  var e = b
+  while e > i and is_space(s.byte(e - 1)) {
+    e -= 1
+  }
+  if i < e and s.byte(i) == 36 {
+    i += 1
+  }
+  var ok = i < e and not (s.byte(i) >= 48 and s.byte(i) <= 57)
+  for k in i..e {
+    if not is_ident(s.byte(k)) {
+      ok = false
+    }
+  }
+  if not ok {
+    return bad_name(px.sx, a, "expected a variable name, like $item")
+  }
+  s.slice(i, e)
+}
+
+// @for ($i = 0; $i < 10; $i++).
+private fn count(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  let s = px.sx.s
+  let semis = if t.args { split_top(s, t.a, t.b, ";") } else { [] }
+  if semis.len() != 2 {
+    return bad_built(px.sx, t.at, "@for is written @for ($i = 0; $i < 10; $i++)")
+  }
+  let init = assigns(px, t.a, semis[0], t)
+  let cond = expr_in(px, semis[0] + 1, semis[1])
+  let step = assigns(px, semis[1] + 1, t.b, t)
+  let b = block(px, i + 1, " endfor ", "@for", t.at)
+  Built([Count(init, cond, step, b.nodes, t.at)], b.i + 1)
+}
+
+// @break, @break(2), @break($i > 3); the same for @continue.
+private fn jump(px: Px, t: Tok, i: Int, cont: Bool) -> Built! {
+  if not t.args {
+    return Built([Jump(cont, none, 1)], i + 1)
+  }
+  let inside = px.sx.s.slice(t.a, t.b).trim()
+  match inside.to_int() {
+    some(n) -> {
+      if n < 1 {
+        return bad_built(px.sx, t.at, "@{t.text} needs a level of 1 or more")
+      }
+      Built([Jump(cont, none, n)], i + 1)
+    }
+    none -> Built([Jump(cont, one_arg(px, t), 1)], i + 1)
+  }
+}
+
+// @switch ($x) @case (1) ... @break @default ... @endswitch.
+private fn switch(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  let subject = one_arg(px, t)
+  var k = i + 1
+  while k < px.toks.len() and px.toks[k].kind == T_TEXT and px.toks[k].text.trim() == "" {
+    k += 1
+  }
+  var arms: List[Arm] = []
+  var fallback = -1
+  let enders = " case default endswitch "
+  while true {
+    if k >= px.toks.len() {
+      return bad_built(px.sx, t.at, "@switch is never closed: @endswitch is missing")
+    }
+    let c = px.toks[k]
+    if c.kind != T_DIR or not enders.contains(" {c.text} ") {
+      return bad_built(px.sx, c.at, "only @case and @default can come right after @switch")
+    }
+    if c.text == "endswitch" {
+      break
+    }
+    var cond = Lit(jsonvalue.Null)
+    if c.text == "case" {
+      cond = one_arg(px, c)
+    } else {
+      fallback = arms.len()
+    }
+    let b = block(px, k + 1, enders, "@switch", t.at)
+    arms.push(Arm(cond, b.nodes))
+    k = b.i
+  }
+  Built([Choose(subject, arms, fallback)], k + 1)
+}
+
+// @include and its kin, with between `min` and `max` arguments.
+private fn include(px: Px, i: Int, kind: Int, min: Int, max: Int) -> Built! {
+  let t = px.toks[i]
+  let args = args_of(px, t)
+  if args.len() < min or args.len() > max {
+    return bad_built(px.sx, t.at, "@{t.text} takes {min} to {max} values")
+  }
+  Built([Include(kind, args, t.at)], i + 1)
+}
+
+// @section('name') ... @endsection (or @show, @stop, @append,
+// @overwrite), and @section('name', 'value').
+private fn section(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  let args = args_of(px, t)
+  if args.len() == 2 {
+    return Built([Define(args[0], [Echo(args[1], false, t.at)], END)], i + 1)
+  }
+  if args.len() != 1 {
+    return bad_built(px.sx, t.at, "@section takes a name, and maybe a value")
+  }
+  let b = block(px, i + 1, " endsection stop show append overwrite ", "@section", t.at)
+  let how = match b.end {
+    "show" -> SHOW
+    "append" -> APPEND
+    "overwrite" -> OVERWRITE
+    _ -> END
+  }
+  Built([Define(args[0], b.nodes, how)], b.i + 1)
+}
+
+// @push('name') ... @endpush and @prepend ... @endprepend.
+private fn push(px: Px, i: Int, front: Bool, close: String) -> Built! {
+  let t = px.toks[i]
+  let name = one_arg(px, t)
+  let b = block(px, i + 1, " {close} ", "@{t.text}", t.at)
+  Built([Push(name, b.nodes, front)], b.i + 1)
+}
+
+// @component('alert', ['type' => 'error']) ... @endcomponent.
+private fn component(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  let args = args_of(px, t)
+  if args.len() < 1 or args.len() > 2 {
+    return bad_built(px.sx, t.at, "@component takes a name, and maybe its data")
+  }
+  let data: Expr? = if args.len() == 2 { args[1] } else { none }
+  let b = block(px, i + 1, " endcomponent ", "@component", t.at)
+  Built([Component(args[0], data, [], b.nodes, t.at)], b.i + 1)
+}
+
+// @slot('title') ... @endslot, or @slot('title', 'value').
+private fn slot(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  let args = args_of(px, t)
+  if args.len() == 2 {
+    return Built([Slot(args[0], [Echo(args[1], false, t.at)], t.at)], i + 1)
+  }
+  if args.len() != 1 {
+    return bad_built(px.sx, t.at, "@slot takes a name, and maybe a value")
+  }
+  let b = block(px, i + 1, " endslot ", "@slot", t.at)
+  Built([Slot(args[0], b.nodes, t.at)], b.i + 1)
+}
+
+// <x-name ...> ... </x-name>, <x-name />, and <x-slot:name> inside one.
+private fn component_tag(px: Px, i: Int) -> Built! {
+  let t = px.toks[i]
+  var attrs: List[Attr] = []
+  for r in t.attrs {
+    attrs.push(attr_of(px, r))
+  }
+  if t.text == "slot" or t.text.starts_with("slot:") {
+    var name = Lit(jsonvalue.string(t.text.replace("slot:", "")))
+    for a in attrs {
+      if a.name == "name" {
+        name = a.value
+      }
+    }
+    let b = block(px, i + 1, " </slot> </{t.text}> ", "<x-{t.text}>", t.at)
+    return Built([Slot(name, b.nodes, t.at)], b.i + 1)
+  }
+  var name = Lit(jsonvalue.string("components.{t.text}"))
+  if t.text == "dynamic-component" {
+    var picked = Lit(jsonvalue.Null)
+    var rest: List[Attr] = []
+    for a in attrs {
+      if a.name == "component" {
+        picked = a.value
+      } else {
+        rest.push(a)
+      }
+    }
+    name = Op(CAT, Lit(jsonvalue.string("components.")), picked, t.at)
+    attrs = rest
+  }
+  if t.closed {
+    return Built([Component(name, none, attrs, [], t.at)], i + 1)
+  }
+  let b = block(px, i + 1, " </{t.text}> ", "<x-{t.text}>", t.at)
+  Built([Component(name, none, attrs, b.nodes, t.at)], b.i + 1)
+}
+
+// An attribute's value: :name="expression", ::name="text" (kept for
+// Alpine.js), name="text with {{ $x }}", or a bare name (true).
+private fn attr_of(px: Px, r: RawAttr) -> Attr! {
+  if r.bare {
+    return Attr(r.name, Lit(jsonvalue.bool(true)))
+  }
+  if r.name.starts_with("::") {
+    return Attr(r.name.slice(1, r.name.len()), Lit(jsonvalue.string(px.sx.s.slice(r.a, r.b))))
+  }
+  if r.name.starts_with(":") {
+    return Attr(r.name.slice(1, r.name.len()), expr_in(px, r.a, r.b))
+  }
+  Attr(r.name, interpolated(px, r.a, r.b))
+}
+
+// Text with {{ }} inside, as one expression that joins the pieces.
+private fn interpolated(px: Px, a: Int, b: Int) -> Expr! {
+  let s = px.sx.s
+  let open = px.sx.o.echo_open
+  let close = px.sx.o.echo_close
+  var out = Lit(jsonvalue.string(""))
+  var k = a
+  var first = true
+  while k < b {
+    let at = find_plain(s.slice(0, b), k, open)
+    let text_end = if at < 0 { b } else { at }
+    var piece = Lit(jsonvalue.string(s.slice(k, text_end)))
+    var next = b
+    if at >= 0 {
+      let end = find_close(s.slice(0, b), at + open.len(), close)
+      if end < 0 {
+        return bad_expr(px.sx, at, "{open} is never closed with {close}")
+      }
+      piece = Op(CAT, piece, expr_in(px, at + open.len(), end), at)
+      next = end + close.len()
+    }
+    out = if first { piece } else { Op(CAT, out, piece, a) }
+    first = false
+    k = next
+  }
+  out
+}
+
+// The template names a list of nodes uses with a fixed name.
+private fn deps_of(nodes: List[Node], acc: List[String]) -> List[String] {
+  var out = acc
+  for n in nodes {
+    match n {
+      When(arms, other) -> {
+        for a in arms {
+          out = deps_of(a.body, out)
+        }
+        out = deps_of(other, out)
+      }
+      Each(_, body, empty) -> out = deps_of(empty, deps_of(body, out))
+      Count(_, _, _, body, _) -> out = deps_of(body, out)
+      Repeat(_, body, _) -> out = deps_of(body, out)
+      Choose(_, arms, _) -> {
+        for a in arms {
+          out = deps_of(a.body, out)
+        }
+      }
+      Include(kind, args, _) -> {
+        let at = if kind == INCLUDE_WHEN or kind == INCLUDE_UNLESS { 1 } else { 0 }
+        out = add_name(out, args[at])
+        if kind == EACH and args.len() == 4 {
+          out = add_name(out, args[3])
+        }
+      }
+      Define(_, body, _) -> out = deps_of(body, out)
+      Push(_, body, _) -> out = deps_of(body, out)
+      Component(name, _, _, body, _) -> out = deps_of(body, add_name(out, name))
+      Slot(_, body, _) -> out = deps_of(body, out)
+      _ -> {}
+    }
+  }
+  out
+}
+
+// Adds the names an expression gives when they're fixed: 'x', or ['a', 'b'].
+private fn add_name(names: List[String], e: Expr) -> List[String] {
+  var out = names
+  match e {
+    Lit(v) -> {
+      let s = v.as_string() ?? ""
+      if s != "" and not has_text(out, s) {
+        out.push(s)
+      }
+    }
+    ListOf(items) -> {
+      for x in items {
+        out = add_name(out, x)
+      }
+    }
+    _ -> {}
+  }
+  out
+}
+
+// ================================================================ expressions
+
+// An expression read, and where the text after it starts.
+type PE {
+  e: Expr
+  i: Int
+}
+
+private fn skip_ws(s: String, i: Int, b: Int) -> Int {
+  var k = i
+  while k < b and is_space(s.byte(k)) {
+    k += 1
+  }
+  k
+}
+
+// Is the symbol `op` at `i`, before `b`?
+private fn sym(s: String, i: Int, b: Int, op: String) -> Bool {
+  i + op.len() <= b and at_word(s, i, op)
+}
+
+// Is the word `w` at `i` (and not the start of a longer name)?
+private fn kw(s: String, i: Int, b: Int, w: String) -> Bool {
+  if not sym(s, i, b, w) {
+    return false
+  }
+  let after = i + w.len()
+  after >= b or not is_ident(s.byte(after))
+}
+
+// The expression between a and b, all of it.
+private fn expr_in(px: Px, a: Int, b: Int) -> Expr! {
+  let s = px.sx.s
+  let i = skip_ws(s, a, b)
+  if i >= b {
+    return bad_expr(px.sx, a, "expected a value here")
+  }
+  let g = p_ternary(px, i, b)
+  let j = skip_ws(s, g.i, b)
+  if j < b {
+    return bad_expr(px.sx, j, "unexpected \"{char_at(s, j)}\" in this expression")
+  }
+  g.e
+}
+
+// Expressions separated by commas, between a and b.
+private fn expr_list(px: Px, a: Int, b: Int) -> List[Expr]! {
+  let s = px.sx.s
+  var out: List[Expr] = []
+  var i = skip_ws(s, a, b)
+  while i < b {
+    let g = p_ternary(px, i, b)
+    out.push(g.e)
+    let j = skip_ws(s, g.i, b)
+    if j >= b {
+      break
+    }
+    if s.byte(j) != 44 {
+      return bad_exprs(px.sx, j, "expected a comma, found \"{char_at(s, j)}\"")
+    }
+    i = skip_ws(s, j + 1, b)
+  }
+  out
+}
+
+// The character at `i`, for messages.
+private fn char_at(s: String, i: Int) -> String {
+  var e = i + 1
+  while e < s.len() and s.byte(e) >= 128 and s.byte(e) < 192 {
+    e += 1
+  }
+  s.slice(i, e)
+}
+
+// c ? a : b, and a ?: b.
+private fn p_ternary(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  let g = p_coalesce(px, i, b)
+  let j = skip_ws(s, g.i, b)
+  if not sym(s, j, b, "?") {
+    return g
+  }
+  if sym(s, j, b, "?:") {
+    let r = p_ternary(px, skip_ws(s, j + 2, b), b)
+    return PE(Op(ELVIS, g.e, r.e, j), r.i)
+  }
+  let yes = p_ternary(px, skip_ws(s, j + 1, b), b)
+  let k = skip_ws(s, yes.i, b)
+  if not sym(s, k, b, ":") {
+    return bad_pe(px.sx, k, "expected \":\" in this \"? :\" choice")
+  }
+  let no = p_ternary(px, skip_ws(s, k + 1, b), b)
+  PE(Pick(g.e, yes.e, no.e), no.i)
+}
+
+// a ?? b: b when a is missing or null.
+private fn p_coalesce(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  let g = p_or(px, i, b)
+  let j = skip_ws(s, g.i, b)
+  if not sym(s, j, b, "??") {
+    return g
+  }
+  let r = p_coalesce(px, skip_ws(s, j + 2, b), b)
+  PE(Op(COALESCE, g.e, r.e, j), r.i)
+}
+
+private fn p_or(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_and(px, i, b)
+  while true {
+    let j = skip_ws(s, g.i, b)
+    if not sym(s, j, b, "||") and not kw(s, j, b, "or") {
+      break
+    }
+    let r = p_and(px, skip_ws(s, j + 2, b), b)
+    g = PE(Op(OR, g.e, r.e, j), r.i)
+  }
+  g
+}
+
+private fn p_and(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_not(px, i, b)
+  while true {
+    let j = skip_ws(s, g.i, b)
+    let len = if sym(s, j, b, "&&") { 2 } else if kw(s, j, b, "and") { 3 } else { 0 }
+    if len == 0 {
+      break
+    }
+    let r = p_not(px, skip_ws(s, j + len, b), b)
+    g = PE(Op(AND, g.e, r.e, j), r.i)
+  }
+  g
+}
+
+// not x (the word binds loosely, as in Jinja; ! binds tightly, as in PHP).
+private fn p_not(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  if kw(s, i, b, "not") {
+    let g = p_not(px, skip_ws(s, i + 3, b), b)
+    return PE(Not(g.e), g.i)
+  }
+  p_cmp(px, i, b)
+}
+
+// The comparison operator at `j`, and its length; 0 when there's none.
+private fn cmp_at(s: String, j: Int, b: Int) -> Int {
+  if sym(s, j, b, "===") {
+    return SAME * 10 + 3
+  }
+  if sym(s, j, b, "!==") {
+    return NOT_SAME * 10 + 3
+  }
+  if sym(s, j, b, "==") {
+    return EQ * 10 + 2
+  }
+  if sym(s, j, b, "!=") or sym(s, j, b, "<>") {
+    return NE * 10 + 2
+  }
+  if sym(s, j, b, "<=") {
+    return LE * 10 + 2
+  }
+  if sym(s, j, b, ">=") {
+    return GE * 10 + 2
+  }
+  if sym(s, j, b, "<") {
+    return LT * 10 + 1
+  }
+  if sym(s, j, b, ">") {
+    return GT * 10 + 1
+  }
+  if kw(s, j, b, "in") {
+    return IN * 10 + 2
+  }
+  if kw(s, j, b, "not") and kw(s, skip_ws(s, j + 3, b), b, "in") {
+    return NOT_IN * 10 + skip_ws(s, j + 3, b) + 2 - j
+  }
+  0
+}
+
+private fn p_cmp(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  let g = p_cat(px, i, b)
+  let j = skip_ws(s, g.i, b)
+  let found = cmp_at(s, j, b)
+  if found == 0 {
+    return g
+  }
+  let r = p_cat(px, skip_ws(s, j + found % 10, b), b)
+  PE(Op(found / 10, g.e, r.e, j), r.i)
+}
+
+// Joining text: a . b (PHP, with a space or a quote after the dot) or a ~ b (Twig).
+private fn p_cat(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_add(px, i, b)
+  while true {
+    let j = skip_ws(s, g.i, b)
+    if not sym(s, j, b, "~") and not sym(s, j, b, ".") {
+      break
+    }
+    let r = p_add(px, skip_ws(s, j + 1, b), b)
+    g = PE(Op(CAT, g.e, r.e, j), r.i)
+  }
+  g
+}
+
+private fn p_add(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_mul(px, i, b)
+  while true {
+    let j = skip_ws(s, g.i, b)
+    let op = if sym(s, j, b, "+") { ADD } else if sym(s, j, b, "-") { SUB } else { 0 }
+    if op == 0 {
+      break
+    }
+    let r = p_mul(px, skip_ws(s, j + 1, b), b)
+    g = PE(Op(op, g.e, r.e, j), r.i)
+  }
+  g
+}
+
+private fn p_mul(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_unary(px, i, b)
+  while true {
+    let j = skip_ws(s, g.i, b)
+    let op = if sym(s, j, b, "*") { MUL } else if sym(s, j, b, "/") { DIV } else if sym(s, j, b, "%") { MOD } else { 0 }
+    if op == 0 {
+      break
+    }
+    let r = p_unary(px, skip_ws(s, j + 1, b), b)
+    g = PE(Op(op, g.e, r.e, j), r.i)
+  }
+  g
+}
+
+private fn p_unary(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  if sym(s, i, b, "!") {
+    let g = p_unary(px, skip_ws(s, i + 1, b), b)
+    return PE(Not(g.e), g.i)
+  }
+  if sym(s, i, b, "-") {
+    let g = p_unary(px, skip_ws(s, i + 1, b), b)
+    return PE(Neg(g.e, i), g.i)
+  }
+  if sym(s, i, b, "+") {
+    return p_unary(px, skip_ws(s, i + 1, b), b)
+  }
+  p_postfix(px, i, b)
+}
+
+// The end of the name starting at `i` (letters, digits, _).
+private fn ident_end(s: String, i: Int, b: Int) -> Int {
+  var k = i
+  while k < b and is_ident(s.byte(k)) {
+    k += 1
+  }
+  k
+}
+
+// After a value: .key, ->key, ?->key, [key], ->method(...), | filter(...).
+private fn p_postfix(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var g = p_primary(px, i, b)
+  while true {
+    let j = g.i
+    let k = skip_ws(s, j, b)
+    if k == j and sym(s, k, b, ".") and k + 1 < b and is_ident(s.byte(k + 1)) {
+      let e = ident_end(s, k + 1, b)
+      g = PE(Get(g.e, Lit(jsonvalue.string(s.slice(k + 1, e))), false, k), e)
+    } else if sym(s, k, b, "->") or sym(s, k, b, "?->") {
+      let soft = s.byte(k) == 63
+      let a = skip_ws(s, if soft { k + 3 } else { k + 2 }, b)
+      let e = ident_end(s, a, b)
+      if e == a {
+        return bad_pe(px.sx, a, "expected a name after ->")
+      }
+      let name = s.slice(a, e)
+      if sym(s, e, b, "(") {
+        let close = paren_end(s, e)
+        if close < 0 or close > b {
+          return bad_pe(px.sx, e, "this ( is never closed")
+        }
+        var args = [g.e]
+        for x in expr_list(px, e + 1, close) {
+          args.push(x)
+        }
+        g = PE(call_of(px, name, args, a), close + 1)
+      } else {
+        g = PE(Get(g.e, Lit(jsonvalue.string(name)), soft, k), e)
+      }
+    } else if sym(s, k, b, "[") {
+      let key = p_ternary(px, skip_ws(s, k + 1, b), b)
+      let c = skip_ws(s, key.i, b)
+      if not sym(s, c, b, "]") {
+        return bad_pe(px.sx, c, "expected \"]\"")
+      }
+      g = PE(Get(g.e, key.e, false, k), c + 1)
+    } else if sym(s, k, b, "|") and not sym(s, k, b, "||") {
+      let a = skip_ws(s, k + 1, b)
+      let e = ident_end(s, a, b)
+      if e == a {
+        return bad_pe(px.sx, a, "expected a filter name after |")
+      }
+      var args = [g.e]
+      var next = e
+      if sym(s, e, b, "(") {
+        let close = paren_end(s, e)
+        if close < 0 or close > b {
+          return bad_pe(px.sx, e, "this ( is never closed")
+        }
+        for x in expr_list(px, e + 1, close) {
+          args.push(x)
+        }
+        next = close + 1
+      }
+      g = PE(call_of(px, s.slice(a, e), args, a), next)
+    } else {
+      break
+    }
+  }
+  g
+}
+
+// A value: a literal, a variable, a call, a list or map, or ( ... ).
+private fn p_primary(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  if i >= b {
+    return bad_pe(px.sx, i, "expected a value here")
+  }
+  let c = s.byte(i)
+  if c == 40 {
+    let g = p_ternary(px, skip_ws(s, i + 1, b), b)
+    let k = skip_ws(s, g.i, b)
+    if not sym(s, k, b, ")") {
+      return bad_pe(px.sx, i, "this ( is never closed")
+    }
+    return PE(g.e, k + 1)
+  }
+  if c == 91 {
+    return p_array(px, i, b)
+  }
+  if c == 39 or c == 34 {
+    return p_string(px, i, b)
+  }
+  if c >= 48 and c <= 57 {
+    return p_number(px, i, b)
+  }
+  if c == 36 or is_ident(c) {
+    return p_name(px, i, b)
+  }
+  bad_pe(px.sx, i, "unexpected \"{char_at(s, i)}\" in this expression")
+}
+
+// A name: true, false, null, a few PHP constants, a call, or a variable.
+private fn p_name(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  let dollar = s.byte(i) == 36
+  let a = if dollar { i + 1 } else { i }
+  var e = ident_end(s, a, b)
+  while sym(s, e, b, "::") and e + 2 < b and is_ident(s.byte(e + 2)) {
+    e = ident_end(s, e + 2, b)
+  }
+  let name = s.slice(a, e)
+  if name == "" {
+    return bad_pe(px.sx, i, "expected a name after $")
+  }
+  if not dollar {
+    match constant(name) {
+      some(v) -> return PE(Lit(v), e)
+      none -> {}
+    }
+  }
+  if sym(s, e, b, "(") {
+    let close = paren_end(s, e)
+    if close < 0 or close > b {
+      return bad_pe(px.sx, e, "this ( is never closed")
+    }
+    return PE(call_of(px, name, expr_list(px, e + 1, close), i), close + 1)
+  }
+  PE(Var(name, i), e)
+}
+
+// true, false, null (any case) and the PHP constants templates use.
+private fn constant(name: String) -> jsonvalue.Value? {
+  match name.lower() {
+    "true" -> return jsonvalue.bool(true)
+    "false" -> return jsonvalue.bool(false)
+    "null" -> return jsonvalue.Null
+    _ -> {}
+  }
+  match name {
+    "JSON_PRETTY_PRINT" -> jsonvalue.bool(true)
+    "STR_PAD_LEFT" -> jsonvalue.string("left")
+    "STR_PAD_RIGHT" -> jsonvalue.string("right")
+    "STR_PAD_BOTH" -> jsonvalue.string("both")
+    "PHP_EOL" -> jsonvalue.string("\n")
+    _ -> none
+  }
+}
+
+// 'text' or "text". Escapes: \\ and the quote; in double quotes also \n \t \r \$.
+private fn p_string(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  let q = s.byte(i)
+  let end = string_end(s, i)
+  if end > b or s.byte(end - 1) != q or end == i + 1 {
+    return bad_pe(px.sx, i, "this string is never closed")
+  }
+  let raw = s.slice(i + 1, end - 1)
+  if not raw.contains("\\") {
+    return PE(Lit(jsonvalue.string(raw)), end)
+  }
+  var parts: List[String] = []
+  var k = 0
+  var from = 0
+  while k < raw.len() {
+    if raw.byte(k) == 92 and k + 1 < raw.len() {
+      let n = raw.byte(k + 1)
+      let rep = if n == 92 or n == q { char_at(raw, k + 1) } else if q == 34 and n == 110 { "\n" } else if q == 34 and n == 116 { "\t" } else if q == 34 and n == 114 { "\r" } else if q == 34 and n == 36 { "$" } else { "" }
+      if rep != "" {
+        parts.push(raw.slice(from, k))
+        parts.push(rep)
+        from = k + 2
+      }
+      k += 2
+    } else {
+      k += 1
+    }
+  }
+  parts.push(raw.slice(from, raw.len()))
+  PE(Lit(jsonvalue.string(parts.join(""))), end)
+}
+
+// 42, 19.90, 1e3, 2.5E-3.
+private fn p_number(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var e = i
+  while e < b and s.byte(e) >= 48 and s.byte(e) <= 57 {
+    e += 1
+  }
+  if e + 1 < b and s.byte(e) == 46 and s.byte(e + 1) >= 48 and s.byte(e + 1) <= 57 {
+    e += 1
+    while e < b and s.byte(e) >= 48 and s.byte(e) <= 57 {
+      e += 1
+    }
+  }
+  if e < b and (s.byte(e) == 101 or s.byte(e) == 69) {
+    var k = e + 1
+    if k < b and (s.byte(k) == 43 or s.byte(k) == 45) {
+      k += 1
+    }
+    if k < b and s.byte(k) >= 48 and s.byte(k) <= 57 {
+      e = k
+      while e < b and s.byte(e) >= 48 and s.byte(e) <= 57 {
+        e += 1
+      }
+    }
+  }
+  let text = s.slice(i, e)
+  match jsonvalue.number(text) {
+    ok(v) -> PE(Lit(v), e)
+    err(_) -> bad_pe(px.sx, i, "{text} isn't a number")
+  }
+}
+
+// [1, 2], ['city' => 'Laval'], and PHP's mixed ['a', 'b' => true].
+private fn p_array(px: Px, i: Int, b: Int) -> PE! {
+  let s = px.sx.s
+  var keys: List[Expr] = []
+  var vals: List[Expr] = []
+  var keyed = false
+  var positional = 0
+  var k = skip_ws(s, i + 1, b)
+  while not sym(s, k, b, "]") {
+    if k >= b {
+      return bad_pe(px.sx, i, "this [ is never closed")
+    }
+    let first = p_ternary(px, k, b)
+    var j = skip_ws(s, first.i, b)
+    if sym(s, j, b, "=>") {
+      let v = p_ternary(px, skip_ws(s, j + 2, b), b)
+      keys.push(first.e)
+      vals.push(v.e)
+      keyed = true
+      j = skip_ws(s, v.i, b)
+    } else {
+      keys.push(Lit(jsonvalue.int(positional)))
+      vals.push(first.e)
+      positional += 1
+    }
+    if sym(s, j, b, ",") {
+      j = skip_ws(s, j + 1, b)
+    } else if not sym(s, j, b, "]") {
+      return bad_pe(px.sx, j, "expected \",\" or \"]\"")
+    }
+    k = j
+  }
+  if keyed {
+    return PE(MapOf(keys, vals), k + 1)
+  }
+  PE(ListOf(vals), k + 1)
+}
+
+// A call by name, checked against the functions known.
+private fn call_of(px: Px, name: String, args: List[Expr], at: Int) -> Expr! {
+  let id = if px.fns.has(name) { F_USER } else { builtin_id(name) }
+  if id < 0 {
+    return bad_expr(px.sx, at, "unknown function \"{name}\"")
+  }
+  check_arity(px, id, name, args.len(), at)
+  Call(id, name, args, at)
+}
+
+// Fails when a built-in function gets too few or too many values.
+private fn check_arity(px: Px, id: Int, name: String, n: Int, at: Int) -> ! {
+  if id == F_USER {
+    return
+  }
+  let ar = arity(id)
+  let min = ar / 100
+  let max = ar % 100
+  if n < min or n > max {
+    let want = if min == max { "{min}" } else if max == 99 { "{min} or more" } else { "{min} to {max}" }
+    return Invalid(message_at(px.sx, at, "{name} takes {want} values, not {n}"), fields_at(px.sx, at))
+  }
+}
+
+// $i = 0, $i += 2, $i++, ++$i, separated by commas (in @for and @set).
+private fn assigns(px: Px, a: Int, b: Int, t: Tok) -> List[Assign]! {
+  var out: List[Assign] = []
+  if not t.args {
+    return bad_assigns(px.sx, t.at, "@{t.text} needs an assignment, like @{t.text}($i = 0)")
+  }
+  var from = a
+  var cuts = split_top(px.sx.s, a, b, ",")
+  cuts.push(b)
+  for c in cuts {
+    if px.sx.s.slice(from, c).trim() != "" {
+      out.push(assign(px, from, c))
+    }
+    from = c + 1
+  }
+  out
+}
+
+// One assignment between a and b.
+private fn assign(px: Px, a: Int, b: Int) -> Assign! {
+  let s = px.sx.s
+  var i = skip_ws(s, a, b)
+  var pre = 0
+  if sym(s, i, b, "++") or sym(s, i, b, "--") {
+    pre = if s.byte(i) == 43 { ADD } else { SUB }
+    i = skip_ws(s, i + 2, b)
+  }
+  let start = if sym(s, i, b, "$") { i + 1 } else { i }
+  let e = ident_end(s, start, b)
+  if e == start or s.byte(start) >= 48 and s.byte(start) <= 57 {
+    return bad_assign(px.sx, i, "expected a variable to set, like $i = 0")
+  }
+  let name = s.slice(start, e)
+  let one = Lit(jsonvalue.int(1))
+  if pre != 0 {
+    return Assign(name, pre, one, i)
+  }
+  let k = skip_ws(s, e, b)
+  if sym(s, k, b, "++") or sym(s, k, b, "--") {
+    let op = if s.byte(k) == 43 { ADD } else { SUB }
+    if skip_ws(s, k + 2, b) < b {
+      return bad_assign(px.sx, k + 2, "unexpected text after {name}++")
+    }
+    return Assign(name, op, one, i)
+  }
+  let ops = [SET, ADD, SUB, MUL, DIV, CAT, CAT]
+  let signs = ["=", "+=", "-=", "*=", "/=", ".=", "~="]
+  for n in 0..signs.len() {
+    if sym(s, k, b, signs[n]) and not sym(s, k, b, "==") {
+      return Assign(name, ops[n], expr_in(px, k + signs[n].len(), b), i)
+    }
+  }
+  bad_assign(px.sx, k, "expected =, +=, -=, *=, /=, .= or ++ after {name}")
+}
+
+// ================================================================ functions: names
+
+// The functions templates can call. F_USER is one of yours.
+let F_USER = 0
+let F_ISSET = 72
+let F_EMPTY = 73
+let F_DEFAULT = 13
+let F_YIELD = 90
+let F_STACK = 91
+let F_HAS_SECTION = 92
+let F_JSON_HTML = 93
+let F_CLASS = 94
+let F_STYLE = 95
+let F_FLAG = 96
+
+// Each built-in function: "name number arity", where arity is
+// min * 100 + max values (99: any number). Inner ones end with @.
+let FUNCTIONS = [
+  "upper 1 101",
+  "strtoupper 1 101",
+  "mb_strtoupper 1 101",
+  "Str::upper 1 101",
+  "lower 2 101",
+  "strtolower 2 101",
+  "mb_strtolower 2 101",
+  "Str::lower 2 101",
+  "title 3 101",
+  "Str::title 3 101",
+  "ucwords 4 101",
+  "capitalize 5 101",
+  "ucfirst 6 101",
+  "Str::ucfirst 6 101",
+  "lcfirst 7 101",
+  "Str::lcfirst 7 101",
+  "trim 8 102",
+  "ltrim 9 102",
+  "rtrim 10 102",
+  "length 11 101",
+  "count 11 101",
+  "len 11 101",
+  "mb_strlen 11 101",
+  "sizeof 11 101",
+  "Str::length 11 101",
+  "strlen 12 101",
+  "default 13 202",
+  "join 14 102",
+  "implode 15 102",
+  "split 16 202",
+  "explode 17 202",
+  "replace 18 203",
+  "str_replace 19 303",
+  "date 20 102",
+  "format_date 20 102",
+  "number 21 104",
+  "number_format 21 104",
+  "money 23 102",
+  "currency 23 102",
+  "percent 24 102",
+  "round 25 102",
+  "floor 26 101",
+  "ceil 27 101",
+  "abs 28 101",
+  "min 29 199",
+  "max 30 199",
+  "sum 31 102",
+  "truncate 32 203",
+  "limit 33 203",
+  "Str::limit 33 203",
+  "words 34 203",
+  "Str::words 34 203",
+  "nl2br 35 101",
+  "escape 36 101",
+  "e 36 101",
+  "htmlspecialchars 36 101",
+  "safe 37 101",
+  "raw 37 101",
+  "striptags 38 101",
+  "strip_tags 38 101",
+  "json 39 102",
+  "json_encode 39 102",
+  "tojson 39 102",
+  "first 40 101",
+  "last 41 101",
+  "reverse 42 101",
+  "sort 43 102",
+  "unique 44 101",
+  "keys 45 101",
+  "array_keys 45 101",
+  "values 46 101",
+  "array_values 46 101",
+  "slice 47 203",
+  "pluck 48 202",
+  "map 48 202",
+  "where 49 203",
+  "contains 50 202",
+  "str_contains 50 202",
+  "Str::contains 50 202",
+  "starts_with 51 202",
+  "str_starts_with 51 202",
+  "Str::startsWith 51 202",
+  "ends_with 52 202",
+  "str_ends_with 52 202",
+  "Str::endsWith 52 202",
+  "in_array 53 202",
+  "has 54 202",
+  "array_key_exists 55 202",
+  "range 56 103",
+  "slug 57 102",
+  "Str::slug 57 102",
+  "urlencode 58 101",
+  "url_encode 58 101",
+  "rawurlencode 58 101",
+  "wordcount 59 101",
+  "str_word_count 59 101",
+  "repeat 60 202",
+  "str_repeat 60 202",
+  "pad 61 204",
+  "str_pad 61 204",
+  "plural 62 203",
+  "pluralize 62 203",
+  "string 63 101",
+  "strval 63 101",
+  "int 64 101",
+  "intval 64 101",
+  "float 65 101",
+  "floatval 65 101",
+  "bool 66 101",
+  "boolval 66 101",
+  "is_numeric 67 101",
+  "is_array 68 101",
+  "is_string 69 101",
+  "is_null 70 101",
+  "type 71 101",
+  "gettype 71 101",
+  "isset 72 199",
+  "empty 73 101",
+  "now 74 0",
+  "chunk 75 202",
+  "batch 75 202",
+  "array_chunk 75 202",
+  "merge 76 199",
+  "array_merge 76 199",
+  "get 77 203",
+  "data_get 77 203",
+  "format 78 199",
+  "sprintf 78 199",
+  "filesize 79 101",
+  "filesizeformat 79 101",
+  "wordwrap 80 203",
+  "only 81 199",
+  "except 82 199",
+  "yield 90 102",
+  "stack 91 101",
+  "hasSection 92 101",
+  "json@ 93 102",
+  "class@ 94 101",
+  "style@ 95 101",
+  "flag@ 96 202",
+]
+
+// A built-in function's number, from any of its names; -1 when unknown.
+private fn builtin_id(name: String) -> Int {
+  for f in FUNCTIONS {
+    let parts = f.split(" ")
+    if parts[0] == name {
+      return parts[1].to_int() ?? -1
+    }
+  }
+  -1
+}
+
+// min * 100 + max values for a function's number.
+private fn arity(id: Int) -> Int {
+  for f in FUNCTIONS {
+    let parts = f.split(" ")
+    if parts[1] == "{id}" {
+      return parts[2].to_int() ?? 0
+    }
+  }
+  0
+}
+
+// ================================================================ rendering
+
+// How the rendering of a list of nodes ended: normally, or at a @break
+// or @continue still `levels` loops deep.
+let NONE = 0
+let BREAK = 1
+let CONTINUE = 2
+
+// Stands for @parent in a section until the layout's section replaces it.
+let PARENT = "\0@parent\0"
+
+// Keys that mark a value as HTML to write as is, or as a component's attributes.
+let SAFE = "\0safe"
+let ATTRS = "\0attributes"
+
+// What a render carries: the engine, the template being rendered (for
+// the positions in failures) and how deep templates are nested.
+type Cx {
+  eng: Engine
+  tpl: Template
+  depth: Int
+}
+
+/*
+  What changes while rendering: the variables (innermost last), the
+  sections and the stacks.
+*/
+type Env {
+  frames: List[Map[String, jsonvalue.Value]]
+  sections: Map[String, String]
+  stacks: Map[String, String]
+  fronts: Map[String, String]
+}
+
+// Text rendered, the variables after it, and a @break or @continue on its way out.
+type Step {
+  text: String
+  env: Env
+  flow: Int
+  levels: Int
+}
+
+// The members of an object as variables.
+private fn frame_of(v: jsonvalue.Value) -> Map[String, jsonvalue.Value] {
+  var m: Map[String, jsonvalue.Value] = {}
+  match v {
+    Obj(f) -> {
+      for k in 0..f.len() {
+        m[f.name(k)] = f.value(k)
+      }
+    }
+    _ -> {}
+  }
+  m
+}
+
+// A whole render: the data's members become variables.
+private fn render_top(e: Engine, t: Template, data: jsonvalue.Value) -> String! {
+  if not data.is_object() and not data.is_null() {
+    return Invalid("{t.name}: the data must be an object, not {data.kind()}", {"template": t.name, "data": data.kind()})
+  }
+  let env = Env([frame_of(data)], {}, {}, {})
+  let cx = Cx(e, t, 0)
+  var out = run(cx, env, t).text
+  if e.options.mode == "sms" {
+    out = sms_text(out, e.options)
+  }
+  too_big(cx, out.len(), 0)
+  out
+}
+
+// Renders a template; when it @extends a layout, the layout is what shows.
+private fn run(cx: Cx, env: Env, t: Template) -> Step! {
+  if cx.depth >= cx.eng.options.max_depth {
+    return bad_step(cx, 0, "templates are nested more than {cx.eng.options.max_depth} deep (max_depth): does one include itself?")
+  }
+  let inner = Cx(cx.eng, t, cx.depth + 1)
+  let st = nodes(inner, env, t.nodes)
+  match t.layout {
+    none -> Step(st.text, st.env, NONE, 0)
+    some(x) -> {
+      let name = name_of(inner, st.env, x, 0)
+      run(inner, st.env, find_template(inner, name, 0))
+    }
+  }
+}
+
+// A template by name: the engine's, or the loader's (read each time).
+private fn find_template(cx: Cx, name: String, at: Int) -> Template! {
+  match cx.eng.templates[name] {
+    some(t) -> t
+    none -> {
+      let l = cx.eng.loader
+      let source = l(name) catch NotFound {
+        return NotFound("{place(cx.tpl.name, cx.tpl.source, at)}: there is no template \"{name}\"")
+      }
+      compile_in(cx.eng, name, source)
+    }
+  }
+}
+
+// Fails when the text has grown past max_output.
+private fn too_big(cx: Cx, size: Int, at: Int) -> ! {
+  let max = cx.eng.options.max_output
+  if max > 0 and size > max {
+    return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: the output is over {max} bytes (max_output)", fields_at_tpl(cx, at))
+  }
+}
+
+// Renders nodes one after the other.
+private fn nodes(cx: Cx, env: Env, list: List[Node]) -> Step! {
+  var parts: List[String] = []
+  var e = env
+  for n in list {
+    match n {
+      Text(s) -> parts.push(s)
+      Echo(x, raw, at) -> parts.push(output(cx, eval(cx, e, x, false), raw, at))
+      _ -> {
+        let st = node(cx, e, n)
+        parts.push(st.text)
+        e = st.env
+        if st.flow != NONE {
+          return Step(parts.join(""), e, st.flow, st.levels)
+        }
+      }
+    }
+  }
+  Step(parts.join(""), e, NONE, 0)
+}
+
+// Renders one node.
+private fn node(cx: Cx, env: Env, n: Node) -> Step! {
+  match n {
+    Text(s) -> Step(s, env, NONE, 0)
+    Echo(x, raw, at) -> Step(output(cx, eval(cx, env, x, false), raw, at), env, NONE, 0)
+    When(arms, other) -> {
+      for a in arms {
+        if truthy(eval(cx, env, a.cond, false)) {
+          return nodes(cx, env, a.body)
+        }
+      }
+      nodes(cx, env, other)
+    }
+    Each(on, body, empty) -> each_loop(cx, env, on, body, empty)
+    Count(init, cond, step, body, at) -> for_loop(cx, env, init, cond, step, body, at)
+    Repeat(cond, body, at) -> for_loop(cx, env, [], cond, [], body, at)
+    Jump(cont, cond, levels) -> {
+      match cond {
+        some(c) -> {
+          if not truthy(eval(cx, env, c, false)) {
+            return Step("", env, NONE, 0)
+          }
+        }
+        none -> {}
+      }
+      Step("", env, if cont { CONTINUE } else { BREAK }, levels)
+    }
+    Choose(subject, arms, fallback) -> choose(cx, env, subject, arms, fallback)
+    Include(kind, args, at) -> include_node(cx, env, kind, args, at)
+    Define(name, body, how) -> define(cx, env, name, body, how)
+    Push(name, body, front) -> {
+      let key = name_of(cx, env, name, 0)
+      let st = nodes(cx, env, body)
+      var e = st.env
+      if front {
+        e.fronts[key] = st.text + (e.fronts[key] ?? "")
+      } else {
+        e.stacks[key] = (e.stacks[key] ?? "") + st.text
+      }
+      Step("", e, NONE, 0)
+    }
+    Component(name, data, attrs, body, at) -> component_node(cx, env, Component(name, data, attrs, body, at))
+    Slot(_, _, at) -> bad_step(cx, at, "a slot belongs inside a component")
+    Props(x, at) -> props(cx, env, x, at)
+    Set(list) -> {
+      var e = env
+      for a in list {
+        e = apply(cx, e, a)
+      }
+      Step("", e, NONE, 0)
+    }
+    Extends(_, at) -> bad_step(cx, at, "@extends belongs at the top of a template, not inside a block")
+  }
+}
+
+/*
+  What a loop does with how its body ended: 0 goes on, 1 stops this
+  loop, 2 passes the @break or @continue to an outer loop.
+*/
+private fn flow_of(st: Step) -> Int {
+  if st.flow == NONE {
+    return 0
+  }
+  if st.levels > 1 {
+    return 2
+  }
+  if st.flow == BREAK { 1 } else { 0 }
+}
+
+// The variables without the innermost frame.
+private fn drop_top(env: Env) -> Env {
+  var e = env
+  var frames: List[Map[String, jsonvalue.Value]] = []
+  for k in 0..env.frames.len() - 1 {
+    frames.push(env.frames[k])
+  }
+  e.frames = frames
+  e
+}
+
+// The $loop names, in order.
+let LOOP_KEYS = ["index", "iteration", "remaining", "count", "first", "last", "even", "odd", "depth", "parent"]
+
+// $loop for turn `i` of `count`.
+private fn loop_value(i: Int, count: Int, depth: Int, parent: jsonvalue.Value) -> jsonvalue.Value {
+  let turn = i + 1
+  let vals = [jsonvalue.int(i), jsonvalue.int(turn), jsonvalue.int(count - turn), jsonvalue.int(count), jsonvalue.bool(i == 0), jsonvalue.bool(turn == count), jsonvalue.bool(turn % 2 == 0), jsonvalue.bool(turn % 2 == 1), jsonvalue.int(depth), parent]
+  jsonvalue.Obj(jsonvalue.Fields(names: LOOP_KEYS, vals: vals))
+}
+
+// @foreach and @forelse.
+private fn each_loop(cx: Cx, env: Env, on: Loop, body: List[Node], empty: List[Node]) -> Step! {
+  let v = eval(cx, env, on.src, false)
+  var vals: List[jsonvalue.Value] = []
+  var names: List[String] = []
+  match v {
+    Arr(list) -> vals = list
+    Obj(f) -> {
+      if marker(v) != "" {
+        return bad_step(cx, on.at, "@foreach can't walk this value")
+      }
+      names = f.names
+      vals = f.vals
+    }
+    Null -> {}
+    _ -> return bad_step(cx, on.at, "@foreach needs a list or an object, not {v.kind()}")
+  }
+  let count = vals.len()
+  if count == 0 {
+    return nodes(cx, env, empty)
+  }
+  if count > cx.eng.options.max_loop {
+    return bad_step(cx, on.at, "this loop has {count} turns, more than max_loop ({cx.eng.options.max_loop})")
+  }
+  var parent = jsonvalue.Null
+  var depth = 1
+  if on.uses_loop {
+    match lookup(env, "loop") {
+      some(p) -> {
+        parent = p
+        depth = ((p.get("depth") ?? jsonvalue.Null).as_int() ?? 0) + 1
+      }
+      none -> {}
+    }
+  }
+  var e = env
+  e.frames.push({})
+  let top = e.frames.len() - 1
+  var parts: List[String] = []
+  var size = 0
+  for i in 0..count {
+    var frame: Map[String, jsonvalue.Value] = {}
+    frame[on.val] = vals[i]
+    if on.key != "" {
+      frame[on.key] = if names.len() > 0 { jsonvalue.string(names[i]) } else { jsonvalue.int(i) }
+    }
+    if on.uses_loop {
+      frame["loop"] = loop_value(i, count, depth, parent)
+    }
+    e.frames[top] = frame
+    let st = nodes(cx, e, body)
+    e = st.env
+    parts.push(st.text)
+    size += st.text.len()
+    too_big(cx, size, on.at)
+    let what = flow_of(st)
+    if what == 1 {
+      break
+    }
+    if what == 2 {
+      return Step(parts.join(""), drop_top(e), st.flow, st.levels - 1)
+    }
+  }
+  Step(parts.join(""), drop_top(e), NONE, 0)
+}
+
+// @for (with its own frame for the counter) and @while (no init, no step).
+private fn for_loop(cx: Cx, env: Env, init: List[Assign], cond: Expr, step: List[Assign], body: List[Node], at: Int) -> Step! {
+  var e = env
+  e.frames.push({})
+  for a in init {
+    e = apply(cx, e, a)
+  }
+  var parts: List[String] = []
+  var size = 0
+  var turns = 0
+  while truthy(eval(cx, e, cond, false)) {
+    turns += 1
+    if turns > cx.eng.options.max_loop {
+      return bad_step(cx, at, "this loop went past max_loop ({cx.eng.options.max_loop}) turns")
+    }
+    let st = nodes(cx, e, body)
+    e = st.env
+    parts.push(st.text)
+    size += st.text.len()
+    too_big(cx, size, at)
+    let what = flow_of(st)
+    if what == 1 {
+      break
+    }
+    if what == 2 {
+      return Step(parts.join(""), drop_top(e), st.flow, st.levels - 1)
+    }
+    for a in step {
+      e = apply(cx, e, a)
+    }
+  }
+  Step(parts.join(""), drop_top(e), NONE, 0)
+}
+
+// @switch: from the first @case equal to the subject (or @default) on,
+// until a @break, as PHP's switch does.
+private fn choose(cx: Cx, env: Env, subject: Expr, arms: List[Arm], fallback: Int) -> Step! {
+  let v = eval(cx, env, subject, false)
+  var start = fallback
+  for k in 0..arms.len() {
+    if k != fallback and loose_equal(v, eval(cx, env, arms[k].cond, false)) {
+      start = k
+      break
+    }
+  }
+  if start < 0 {
+    return Step("", env, NONE, 0)
+  }
+  var parts: List[String] = []
+  var e = env
+  for k in start..arms.len() {
+    let st = nodes(cx, e, arms[k].body)
+    parts.push(st.text)
+    e = st.env
+    if st.flow == BREAK and st.levels == 1 {
+      break
+    }
+    if st.flow != NONE {
+      let levels = if st.flow == BREAK { st.levels - 1 } else { st.levels }
+      return Step(parts.join(""), e, st.flow, levels)
+    }
+  }
+  Step(parts.join(""), e, NONE, 0)
+}
+
+// A value used as a template or section name.
+private fn name_of(cx: Cx, env: Env, x: Expr, at: Int) -> String! {
+  let v = eval(cx, env, x, false)
+  match v {
+    Str(s) -> s
+    _ -> bad_text(cx, at, "a template or section name must be text, not {v.kind()}")
+  }
+}
+
+// @include, @includeIf, @includeWhen, @includeUnless, @includeFirst, @each.
+private fn include_node(cx: Cx, env: Env, kind: Int, args: List[Expr], at: Int) -> Step! {
+  if kind == EACH {
+    return each_view(cx, env, args, at)
+  }
+  var name_at = 0
+  if kind == INCLUDE_WHEN or kind == INCLUDE_UNLESS {
+    let yes = truthy(eval(cx, env, args[0], false))
+    if yes != (kind == INCLUDE_WHEN) {
+      return Step("", env, NONE, 0)
+    }
+    name_at = 1
+  }
+  let data = if args.len() > name_at + 1 { eval(cx, env, args[name_at + 1], false) } else { jsonvalue.Null }
+  if kind == INCLUDE_FIRST {
+    let names = eval(cx, env, args[0], false)
+    for n in names.items() {
+      let t = find_template(cx, n.as_string() ?? "", at) catch NotFound {
+        continue
+      }
+      return with_data(cx, env, t, data, at)
+    }
+    return bad_step(cx, at, "@includeFirst found none of its templates")
+  }
+  let name = name_of(cx, env, args[name_at], at)
+  if kind == INCLUDE_IF {
+    let t = find_template(cx, name, at) catch NotFound {
+      return Step("", env, NONE, 0)
+    }
+    return with_data(cx, env, t, data, at)
+  }
+  with_data(cx, env, find_template(cx, name, at), data, at)
+}
+
+// Renders an included template: it sees the variables, plus `data`.
+private fn with_data(cx: Cx, env: Env, t: Template, data: jsonvalue.Value, at: Int) -> Step! {
+  if not data.is_object() and not data.is_null() {
+    return bad_step(cx, at, "the data for a template must be an object (['key' => value]), not {data.kind()}")
+  }
+  var e = env
+  e.frames.push(frame_of(data))
+  let st = run(cx, e, t)
+  var back = st.env
+  back.frames = env.frames
+  Step(st.text, back, NONE, 0)
+}
+
+// @each('view', $items, 'item', 'empty-view'): the view for each item.
+private fn each_view(cx: Cx, env: Env, args: List[Expr], at: Int) -> Step! {
+  let view = find_template(cx, name_of(cx, env, args[0], at), at)
+  let items = eval(cx, env, args[1], false)
+  let var_name = name_of(cx, env, args[2], at)
+  let list = items.items()
+  if list.len() == 0 {
+    if args.len() < 4 {
+      return Step("", env, NONE, 0)
+    }
+    let other = name_of(cx, env, args[3], at)
+    if other.starts_with("raw|") {
+      return Step(other.slice(4, other.len()), env, NONE, 0)
+    }
+    return with_data(cx, env, find_template(cx, other, at), jsonvalue.Null, at)
+  }
+  if list.len() > cx.eng.options.max_loop {
+    return bad_step(cx, at, "@each has {list.len()} items, more than max_loop ({cx.eng.options.max_loop})")
+  }
+  let keys = items.keys()
+  var parts: List[String] = []
+  var e = env
+  var size = 0
+  for i in 0..list.len() {
+    let key = if keys.len() > 0 { jsonvalue.string(keys[i]) } else { jsonvalue.int(i) }
+    let data = jsonvalue.empty_object().with(var_name, list[i]).with("key", key)
+    let st = with_data(cx, e, view, data, at)
+    e = st.env
+    parts.push(st.text)
+    size += st.text.len()
+    too_big(cx, size, at)
+  }
+  Step(parts.join(""), e, NONE, 0)
+}
+
+// @section ... @endsection, @show, @append, @overwrite.
+private fn define(cx: Cx, env: Env, name: Expr, body: List[Node], how: Int) -> Step! {
+  let key = name_of(cx, env, name, 0)
+  let st = nodes(cx, env, body)
+  var e = st.env
+  let old = e.sections[key]
+  if how == OVERWRITE {
+    e.sections[key] = st.text
+  } else if how == APPEND {
+    e.sections[key] = (old ?? "") + st.text
+  } else {
+    match old {
+      some(x) -> e.sections[key] = x.replace(PARENT, st.text)
+      none -> e.sections[key] = st.text
+    }
+  }
+  if how == SHOW {
+    return Step((e.sections[key] ?? "").replace(PARENT, ""), e, NONE, 0)
+  }
+  Step("", e, NONE, 0)
+}
+
+// A component: its slots rendered here, then its template with only
+// the attributes, $slot, the named slots and $attributes as variables.
+private fn component_node(cx: Cx, env: Env, c: Node) -> Step! {
+  match c {
+    Component(name, data, attrs, body, at) -> {
+      let t = find_template(cx, name_of(cx, env, name, at), at)
+      var names: List[String] = []
+      var vals: List[jsonvalue.Value] = []
+      match data {
+        some(d) -> {
+          let v = eval(cx, env, d, false)
+          for k in v.keys() {
+            names.push(k)
+            vals.push(v.get(k) ?? jsonvalue.Null)
+          }
+        }
+        none -> {}
+      }
+      for a in attrs {
+        names.push(a.name)
+        vals.push(eval(cx, env, a.value, false))
+      }
+      var vars: Map[String, jsonvalue.Value] = {}
+      var main: List[Node] = []
+      var e = env
+      for n in body {
+        match n {
+          Slot(sn, sb, sat) -> {
+            let key = name_of(cx, e, sn, sat)
+            let st = nodes(cx, e, sb)
+            e = st.env
+            vars[camel(key)] = safe(st.text)
+          }
+          _ -> main.push(n)
+        }
+      }
+      let st = nodes(cx, e, main)
+      e = st.env
+      vars["slot"] = safe(st.text)
+      for k in 0..names.len() {
+        vars[camel(names[k])] = vals[k]
+      }
+      vars["attributes"] = attributes(jsonvalue.Fields(names: names, vals: vals))
+      var inside = e
+      inside.frames = [vars]
+      let out = run(cx, inside, t)
+      var back = out.env
+      back.frames = e.frames
+      Step(out.text, back, NONE, 0)
+    }
+    _ -> Step("", env, NONE, 0)
+  }
+}
+
+// kebab-case to camelCase, as Blade names a component's variables.
+private fn camel(name: String) -> String {
+  if not name.contains("-") {
+    return name
+  }
+  let parts = name.split("-")
+  var out: List[String] = [parts[0]]
+  for k in 1..parts.len() {
+    out.push(first_up(parts[k]))
+  }
+  out.join("")
+}
+
+// @props(['type' => 'info', 'message']): defaults for the variables,
+// and those names taken out of $attributes.
+private fn props(cx: Cx, env: Env, x: Expr, at: Int) -> Step! {
+  let v = eval(cx, env, x, false)
+  let top = env.frames.len() - 1
+  var frame = env.frames[top]
+  var attrs = (frame["attributes"] ?? attributes(jsonvalue.Fields())).get(ATTRS) ?? jsonvalue.empty_object()
+  let keys = v.keys()
+  let items = v.items()
+  for k in 0..items.len() {
+    let positional = keys.len() == 0 or is_digits(keys[k])
+    let prop = if positional { items[k].as_string() ?? "" } else { keys[k] }
+    if prop == "" {
+      return bad_step(cx, at, "@props needs names: @props(['type' => 'info', 'message'])")
+    }
+    if not positional and not frame.has(camel(prop)) {
+      frame[camel(prop)] = items[k]
+    }
+    attrs = attrs.without(prop)
+  }
+  frame["attributes"] = jsonvalue.Obj(jsonvalue.Fields(names: [ATTRS], vals: [attrs]))
+  var e = env
+  e.frames[top] = frame
+  Step("", e, NONE, 0)
+}
+
+// $x = value (and +=, -=, ...): changes the variable where it is, or
+// makes it in the innermost frame.
+private fn apply(cx: Cx, env: Env, a: Assign) -> Env! {
+  var v = eval(cx, env, a.value, false)
+  if a.op != SET {
+    v = combine(cx, a.op, eval(cx, env, Var(a.name, a.at), false), v, a.at)
+  }
+  var at = env.frames.len() - 1
+  var k = at
+  while k >= 0 {
+    if env.frames[k].has(a.name) {
+      at = k
+      break
+    }
+    k -= 1
+  }
+  var e = env
+  var frame = e.frames[at]
+  frame[a.name] = v
+  e.frames[at] = frame
+  e
+}
+
+// A variable, from the innermost frame out.
+private fn lookup(env: Env, name: String) -> jsonvalue.Value? {
+  var k = env.frames.len() - 1
+  while k >= 0 {
+    match env.frames[k][name] {
+      some(v) -> return v
+      none -> k -= 1
+    }
+  }
+  none
+}
+
+// A value written into the output: escaped for HTML unless it's raw,
+// safe HTML, or the mode isn't html.
+private fn output(cx: Cx, v: jsonvalue.Value, raw: Bool, at: Int) -> String! {
+  let s = show(cx, v, at)
+  if raw or cx.eng.options.mode != "html" or marker(v) != "" {
+    return s
+  }
+  html_escape(s)
+}
+
+// ================================================================ evaluating expressions
+
+/*
+  An expression's value. `soft` is on where a missing value is expected
+  (left of ??, inside isset, empty and default, after ?->): it gives
+  null instead of failing.
+*/
+private fn eval(cx: Cx, env: Env, e: Expr, soft: Bool) -> jsonvalue.Value! {
+  match e {
+    Lit(v) -> v
+    Var(name, at) -> {
+      match lookup(env, name) {
+        some(v) -> v
+        none -> missing(cx, soft, at, "${name} is not defined")
+      }
+    }
+    Get(t, k, s, at) -> get(cx, eval(cx, env, t, soft or s), eval(cx, env, k, false), soft or s, at)
+    Call(id, name, args, at) -> call(cx, env, id, name, args, at, soft)
+    Not(x) -> jsonvalue.bool(not truthy(eval(cx, env, x, soft)))
+    Neg(x, at) -> arith(cx, SUB, jsonvalue.int(0), eval(cx, env, x, soft), at)
+    Op(op, l, r, at) -> {
+      if op == AND {
+        return jsonvalue.bool(truthy(eval(cx, env, l, soft)) and truthy(eval(cx, env, r, soft)))
+      }
+      if op == OR {
+        return jsonvalue.bool(truthy(eval(cx, env, l, soft)) or truthy(eval(cx, env, r, soft)))
+      }
+      if op == COALESCE {
+        let a = eval(cx, env, l, true)
+        return if a.is_null() { eval(cx, env, r, soft) } else { a }
+      }
+      if op == ELVIS {
+        let a = eval(cx, env, l, soft)
+        return if truthy(a) { a } else { eval(cx, env, r, soft) }
+      }
+      combine(cx, op, eval(cx, env, l, soft), eval(cx, env, r, soft), at)
+    }
+    Pick(c, a, b) -> {
+      if truthy(eval(cx, env, c, soft)) {
+        return eval(cx, env, a, soft)
+      }
+      eval(cx, env, b, soft)
+    }
+    ListOf(items) -> {
+      var out: List[jsonvalue.Value] = []
+      for x in items {
+        out.push(eval(cx, env, x, soft))
+      }
+      jsonvalue.array(out)
+    }
+    MapOf(keys, vals) -> {
+      var o = jsonvalue.empty_object()
+      for k in 0..keys.len() {
+        o = o.with(key_text(eval(cx, env, keys[k], soft)), eval(cx, env, vals[k], soft))
+      }
+      o
+    }
+  }
+}
+
+// A value that isn't there: null when soft or when missing is "empty".
+private fn missing(cx: Cx, soft: Bool, at: Int, msg: String) -> jsonvalue.Value! {
+  if soft or cx.eng.options.missing == "empty" {
+    return jsonvalue.Null
+  }
+  bad_value(cx, at, msg)
+}
+
+// base.key, base->key, base['key'], base[0] (from the end when negative).
+private fn get(cx: Cx, base: jsonvalue.Value, key: jsonvalue.Value, soft: Bool, at: Int) -> jsonvalue.Value! {
+  let k = key_text(key)
+  match base {
+    Obj(f) -> {
+      match f.get(k) {
+        some(v) -> v
+        none -> missing(cx, soft, at, "there is no \"{k}\" in this object")
+      }
+    }
+    Arr(list) -> {
+      var i = k.to_int() ?? list.len()
+      if i < 0 {
+        i += list.len()
+      }
+      if i >= 0 and i < list.len() {
+        return list[i]
+      }
+      missing(cx, soft, at, "there is no item {k} in this list of {list.len()}")
+    }
+    _ -> missing(cx, soft, at, "can't read \"{k}\" of {base.kind()}")
+  }
+}
+
+// A key as text: strings as they are, numbers by their text.
+private fn key_text(v: jsonvalue.Value) -> String {
+  match v {
+    Str(s) -> s
+    Number(t) -> t
+    Bool(on) -> if on { "1" } else { "" }
+    _ -> v.encode()
+  }
+}
+
+// The operators that need both values.
+private fn combine(cx: Cx, op: Int, a: jsonvalue.Value, b: jsonvalue.Value, at: Int) -> jsonvalue.Value! {
+  if op == EQ or op == NE {
+    return jsonvalue.bool(loose_equal(a, b) == (op == EQ))
+  }
+  if op == SAME or op == NOT_SAME {
+    return jsonvalue.bool(strict_equal(a, b) == (op == SAME))
+  }
+  if op >= LT and op <= GE {
+    let c = compare(cx, a, b, at)
+    let yes = if op == LT { c < 0 } else if op == LE { c <= 0 } else if op == GT { c > 0 } else { c >= 0 }
+    return jsonvalue.bool(yes)
+  }
+  if op == IN or op == NOT_IN {
+    return jsonvalue.bool(holds(cx, b, a, at) == (op == IN))
+  }
+  if op == CAT {
+    return jsonvalue.string(show(cx, a, at) + show(cx, b, at))
+  }
+  arith(cx, op, a, b, at)
+}
+
+// Does `hay` hold `needle`: an item of a list, a key of an object, a piece of text?
+private fn holds(cx: Cx, hay: jsonvalue.Value, needle: jsonvalue.Value, at: Int) -> Bool! {
+  match hay {
+    Arr(list) -> {
+      for x in list {
+        if loose_equal(x, needle) {
+          return true
+        }
+      }
+      false
+    }
+    Obj(f) -> f.find(key_text(needle)) >= 0
+    Str(s) -> s.contains(show(cx, needle, at))
+    Null -> false
+    _ -> bad_bool(cx, at, "\"in\" needs a list, an object or text, not {hay.kind()}")
+  }
+}
+
+// ================================================================ values
+
+/*
+  Is the value true, PHP's way: null, false, 0, "", "0", an empty list
+  and an empty object are false.
+*/
+private fn truthy(v: jsonvalue.Value) -> Bool {
+  match v {
+    Null -> false
+    Bool(on) -> on
+    Number(t) -> jsonvalue.compare_numbers(t, "0") != 0
+    Str(s) -> s != "" and s != "0"
+    Arr(list) -> list.len() > 0
+    Obj(f) -> {
+      if marker(v) == SAFE {
+        return (f.value(0).as_string() ?? "") != ""
+      }
+      if marker(v) == ATTRS {
+        return f.value(0).len() > 0
+      }
+      f.len() > 0
+    }
+  }
+}
+
+// SAFE or ATTRS when the value is one of the package's marked values, else "".
+private fn marker(v: jsonvalue.Value) -> String {
+  match v {
+    Obj(f) -> {
+      if f.len() == 1 and (f.name(0) == SAFE or f.name(0) == ATTRS) {
+        return f.name(0)
+      }
+      ""
+    }
+    _ -> ""
+  }
+}
+
+/*
+  HTML to write as it is, even in {{ }}: what your functions give for
+  markup they built themselves (escape what came from users first).
+*/
+fn safe(html: String) -> jsonvalue.Value {
+  jsonvalue.Obj(jsonvalue.Fields(names: [SAFE], vals: [jsonvalue.string(html)]))
+}
+
+// A component's $attributes.
+private fn attributes(f: jsonvalue.Fields) -> jsonvalue.Value {
+  jsonvalue.Obj(jsonvalue.Fields(names: [ATTRS], vals: [jsonvalue.Obj(f)]))
+}
+
+// Attributes as HTML: type="error" class="mt-4" disabled.
+private fn attrs_html(cx: Cx, v: jsonvalue.Value, at: Int) -> String! {
+  var parts: List[String] = []
+  for k in v.keys() {
+    let x = v.get(k) ?? jsonvalue.Null
+    match x {
+      Bool(on) -> {
+        if on {
+          parts.push(k)
+        }
+      }
+      Null -> {}
+      _ -> parts.push("{k}=\"{html_escape(show(cx, x, at))}\"")
+    }
+  }
+  parts.join(" ")
+}
+
+// A value as text: null is "", true is "1", false is "" (as PHP writes them).
+private fn show(cx: Cx, v: jsonvalue.Value, at: Int) -> String! {
+  match v {
+    Null -> ""
+    Bool(on) -> if on { "1" } else { "" }
+    Number(t) -> t
+    Str(s) -> s
+    Arr(_) -> bad_text(cx, at, "can't write a list as text: use @json, join(...) or a loop")
+    Obj(f) -> {
+      let m = marker(v)
+      if m == SAFE {
+        return f.value(0).as_string() ?? ""
+      }
+      if m == ATTRS {
+        return attrs_html(cx, f.value(0), at)
+      }
+      bad_text(cx, at, "can't write an object as text: use @json, or one of its keys")
+    }
+  }
+}
+
+/*
+  The number a value stands for, as JSON number text: numbers, text that
+  reads as a number ("12", " 3.5 "), true/false (1/0) and null (0).
+*/
+private fn numeric(v: jsonvalue.Value) -> String? {
+  match v {
+    Number(t) -> t
+    Str(s) -> {
+      let t = s.trim()
+      if t.contains("e") or t.contains("E") or t.contains("_") {
+        return none
+      }
+      match t.to_decimal() {
+        some(d) -> "{d}"
+        none -> none
+      }
+    }
+    Bool(on) -> if on { "1" } else { "0" }
+    Null -> "0"
+    _ -> none
+  }
+}
+
+// ==, PHP's way: null and booleans by truth, numbers by value (also
+// numbers written as text), the rest by content.
+private fn loose_equal(a: jsonvalue.Value, b: jsonvalue.Value) -> Bool {
+  if a.is_null() or b.is_null() or a.is_bool() or b.is_bool() {
+    return truthy(a) == truthy(b)
+  }
+  if a.is_string() and b.is_string() {
+    let x = a.as_string() ?? ""
+    let y = b.as_string() ?? ""
+    match numeric(a) {
+      some(n) -> {
+        match numeric(b) {
+          some(m) -> return jsonvalue.compare_numbers(n, m) == 0
+          none -> {}
+        }
+      }
+      none -> {}
+    }
+    return x == y
+  }
+  if a.is_number() or b.is_number() {
+    match numeric(a) {
+      some(n) -> {
+        match numeric(b) {
+          some(m) -> return jsonvalue.compare_numbers(n, m) == 0
+          none -> return false
+        }
+      }
+      none -> return false
+    }
+  }
+  jsonvalue.equal(a, b)
+}
+
+// ===: the same kind and the same value.
+private fn strict_equal(a: jsonvalue.Value, b: jsonvalue.Value) -> Bool {
+  if a.kind() != b.kind() {
+    return false
+  }
+  match a {
+    Number(t) -> jsonvalue.compare_numbers(t, b.number_text() ?? "0") == 0
+    _ -> jsonvalue.equal(a, b)
+  }
+}
+
+// -1, 0 or 1: numbers by value, text byte by byte.
+private fn compare(cx: Cx, a: jsonvalue.Value, b: jsonvalue.Value, at: Int) -> Int! {
+  if a.is_string() and b.is_string() {
+    let x = a.as_string() ?? ""
+    let y = b.as_string() ?? ""
+    match numeric(a) {
+      some(n) -> {
+        match numeric(b) {
+          some(m) -> return jsonvalue.compare_numbers(n, m)
+          none -> {}
+        }
+      }
+      none -> {}
+    }
+    if x == y {
+      return 0
+    }
+    return if before(x, y) { -1 } else { 1 }
+  }
+  match numeric(a) {
+    some(n) -> {
+      match numeric(b) {
+        some(m) -> return jsonvalue.compare_numbers(n, m)
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+  bad_int(cx, at, "can't compare {a.kind()} with {b.kind()}")
+}
+
+// Is `a` before `b`, byte by byte?
+private fn before(a: String, b: String) -> Bool {
+  let n = if a.len() < b.len() { a.len() } else { b.len() }
+  for i in 0..n {
+    if a.byte(i) != b.byte(i) {
+      return a.byte(i) < b.byte(i)
+    }
+  }
+  a.len() < b.len()
+}
+
+// How many digits a number's text has.
+private fn digit_count(t: String) -> Int {
+  var n = 0
+  for i in 0..t.len() {
+    if t.byte(i) >= 48 and t.byte(i) <= 57 {
+      n += 1
+    }
+  }
+  n
+}
+
+// A Decimal for exact arithmetic, when the number is small enough that
+// no result can overflow (18 digits); none otherwise.
+private fn small_decimal(t: String) -> Decimal? {
+  if digit_count(t) > 18 or t.contains("e") or t.contains("E") {
+    return none
+  }
+  t.to_decimal()
+}
+
+/*
+  + - * / %: exact Decimals for ordinary numbers (19.90 * 3 is 59.70),
+  Floats for very large ones. Text that reads as a number counts as one.
+*/
+private fn arith(cx: Cx, op: Int, a: jsonvalue.Value, b: jsonvalue.Value, at: Int) -> jsonvalue.Value! {
+  let x = numeric(a) ?? ""
+  let y = numeric(b) ?? ""
+  if x == "" or y == "" {
+    let bad = if x == "" { a } else { b }
+    return bad_value(cx, at, "can't do arithmetic with {bad.kind()}")
+  }
+  if (op == DIV or op == MOD) and jsonvalue.compare_numbers(y, "0") == 0 {
+    return bad_value(cx, at, "division by zero")
+  }
+  match small_decimal(x) {
+    some(dx) -> {
+      match small_decimal(y) {
+        some(dy) -> {
+          if op == ADD {
+            return jsonvalue.decimal(dx + dy)
+          }
+          if op == SUB {
+            return jsonvalue.decimal(dx - dy)
+          }
+          if op == MUL {
+            return jsonvalue.decimal(dx * dy)
+          }
+          if op == DIV {
+            var q = dx / dy
+            if q.places() > 10 {
+              q = q.round(10)
+            }
+            return jsonvalue.number(strip_zeros("{q}"))
+          }
+          let ix = dx.trunc(0).to_int() ?? 0
+          let iy = dy.trunc(0).to_int() ?? 1
+          if iy == 0 {
+            return bad_value(cx, at, "division by zero")
+          }
+          return jsonvalue.int(ix % iy)
+        }
+        none -> {}
+      }
+    }
+    none -> {}
+  }
+  let fx = x.to_float() ?? 0.0
+  let fy = y.to_float() ?? 0.0
+  let r = if op == ADD { fx + fy } else if op == SUB { fx - fy } else if op == MUL { fx * fy } else if op == DIV { fx / fy } else { fx - (fx / fy).trunc() * fy }
+  jsonvalue.float(r)
+}
+
+// "2.500" is "2.5", "5.0" is "5".
+private fn strip_zeros(t: String) -> String {
+  if not t.contains(".") {
+    return t
+  }
+  var e = t.len()
+  while t.byte(e - 1) == 48 {
+    e -= 1
+  }
+  if t.byte(e - 1) == 46 {
+    e -= 1
+  }
+  t.slice(0, e)
+}
+
+// ================================================================ functions
+
+// A call: the few that read the variables or the sections first, then
+// yours, then the built-in ones.
+private fn call(cx: Cx, env: Env, id: Int, name: String, args: List[Expr], at: Int, soft: Bool) -> jsonvalue.Value! {
+  if id == F_ISSET {
+    for x in args {
+      if eval(cx, env, x, true).is_null() {
+        return jsonvalue.bool(false)
+      }
+    }
+    return jsonvalue.bool(true)
+  }
+  if id == F_EMPTY {
+    return jsonvalue.bool(not truthy(eval(cx, env, args[0], true)))
+  }
+  if id == F_DEFAULT {
+    let v = eval(cx, env, args[0], true)
+    if v.is_null() or (v.as_string() ?? "x") == "" {
+      return eval(cx, env, args[1], soft)
+    }
+    return v
+  }
+  if id == F_YIELD or id == F_STACK or id == F_HAS_SECTION {
+    let key = name_of(cx, env, args[0], at)
+    if id == F_STACK {
+      return safe((env.fronts[key] ?? "") + (env.stacks[key] ?? ""))
+    }
+    if id == F_HAS_SECTION {
+      return jsonvalue.bool(env.sections.has(key))
+    }
+    match env.sections[key] {
+      some(s) -> return safe(s.replace(PARENT, ""))
+      none -> return if args.len() > 1 { eval(cx, env, args[1], soft) } else { jsonvalue.string("") }
+    }
+  }
+  var vals: List[jsonvalue.Value] = []
+  for x in args {
+    vals.push(eval(cx, env, x, soft))
+  }
+  if id == F_USER {
+    match cx.eng.functions[name] {
+      some(f) -> return f(vals)
+      none -> return bad_value(cx, at, "unknown function \"{name}\": this engine doesn't have it")
+    }
+  }
+  builtin(cx, id, vals, at)
+}
+
+// The `i`th value as a whole number, or `default` when it isn't given.
+private fn int_arg(cx: Cx, a: List[jsonvalue.Value], i: Int, default: Int, at: Int) -> Int! {
+  if a.len() <= i {
+    return default
+  }
+  match small_decimal(numeric(a[i]) ?? "x") {
+    some(d) -> d.trunc(0).to_int() ?? default
+    none -> bad_int(cx, at, "expected a whole number, not {a[i].kind()}")
+  }
+}
+
+// The `i`th value as text, or `default` when it isn't given.
+private fn text_arg(cx: Cx, a: List[jsonvalue.Value], i: Int, default: String, at: Int) -> String! {
+  if a.len() <= i {
+    return default
+  }
+  show(cx, a[i], at)
+}
+
+// The built-in functions (README lists them).
+private fn builtin(cx: Cx, id: Int, a: List[jsonvalue.Value], at: Int) -> jsonvalue.Value! {
+  let o = cx.eng.options
+  let s = if a.len() > 0 and (a[0].is_string() or a[0].is_number() or marker(a[0]) == SAFE) { show(cx, a[0], at) } else { "" }
+  match id {
+    1 -> jsonvalue.string(case_map(s, true))
+    2 -> jsonvalue.string(case_map(s, false))
+    3 -> jsonvalue.string(title_case(s, true))
+    4 -> jsonvalue.string(title_case(s, false))
+    5 -> jsonvalue.string(first_up(case_map(s, false)))
+    6 -> jsonvalue.string(first_up(s))
+    7 -> jsonvalue.string(first_down(s))
+    8 -> jsonvalue.string(trim_chars(s, text_arg(cx, a, 1, " \t\n\r\0", at), true, true))
+    9 -> jsonvalue.string(trim_chars(s, text_arg(cx, a, 1, " \t\n\r\0", at), true, false))
+    10 -> jsonvalue.string(trim_chars(s, text_arg(cx, a, 1, " \t\n\r\0", at), false, true))
+    11 -> jsonvalue.int(size_of(cx, a[0], at))
+    12 -> jsonvalue.int(show(cx, a[0], at).len())
+    14 -> jsonvalue.string(join_values(cx, a[0], text_arg(cx, a, 1, "", at), at))
+    15 -> {
+      if a.len() == 1 or a[0].is_array() {
+        return jsonvalue.string(join_values(cx, a[0], text_arg(cx, a, 1, "", at), at))
+      }
+      jsonvalue.string(join_values(cx, a[1], show(cx, a[0], at), at))
+    }
+    16 -> split_text(show(cx, a[0], at), show(cx, a[1], at))
+    17 -> split_text(show(cx, a[1], at), show(cx, a[0], at))
+    18 -> replace_in(cx, a, at)
+    19 -> str_replace(cx, a[0], a[1], a[2], at)
+    20 -> jsonvalue.string(date_text(cx, a[0], text_arg(cx, a, 1, o.date_format, at), at))
+    21 -> {
+      let dec = text_arg(cx, a, 2, decimal_mark(o), at)
+      let group = text_arg(cx, a, 3, group_mark(o), at)
+      jsonvalue.string(number_text(cx, a[0], int_arg(cx, a, 1, 0, at), dec, group, at))
+    }
+    23 -> jsonvalue.string(money_text(cx, a[0], int_arg(cx, a, 1, 2, at), at))
+    24 -> {
+      let n = arith(cx, MUL, a[0], jsonvalue.int(100), at)
+      let suffix = if locale_index(o.locale) == 0 or locale_index(o.locale) == 3 { " %" } else { "%" }
+      jsonvalue.string(number_text(cx, n, int_arg(cx, a, 1, 0, at), decimal_mark(o), group_mark(o), at) + suffix)
+    }
+    25 -> rounded(cx, a[0], int_arg(cx, a, 1, 0, at), 0, at)
+    26 -> rounded(cx, a[0], 0, 1, at)
+    27 -> rounded(cx, a[0], 0, 2, at)
+    28 -> rounded(cx, a[0], -1, 3, at)
+    29 -> extreme(cx, a, -1, at)
+    30 -> extreme(cx, a, 1, at)
+    31 -> {
+      var total = jsonvalue.int(0)
+      for x in a[0].items() {
+        let v = if a.len() > 1 { dig(x, show(cx, a[1], at)) } else { x }
+        total = arith(cx, ADD, total, v, at)
+      }
+      total
+    }
+    32 -> jsonvalue.string(cut(s, int_arg(cx, a, 1, 0, at), text_arg(cx, a, 2, "…", at)))
+    33 -> jsonvalue.string(cut(s, int_arg(cx, a, 1, 0, at), text_arg(cx, a, 2, "...", at)))
+    34 -> jsonvalue.string(first_words(s, int_arg(cx, a, 1, 0, at), text_arg(cx, a, 2, "...", at)))
+    35 -> {
+      let text = if o.mode == "html" and marker(a[0]) == "" { html_escape(s) } else { s }
+      safe(text.replace("\r\n", "\n").replace("\n", "<br />\n"))
+    }
+    36 -> if marker(a[0]) == SAFE { a[0] } else { safe(html_escape(s)) }
+    37 -> safe(s)
+    38 -> jsonvalue.string(strip_tags(s, false))
+    39 -> jsonvalue.string(if a.len() > 1 and truthy(a[1]) { a[0].pretty() } else { a[0].encode() })
+    40 -> pick_end(a[0], true)
+    41 -> pick_end(a[0], false)
+    42 -> reversed(a[0])
+    43 -> sorted(cx, a[0], text_arg(cx, a, 1, "", at), at)
+    44 -> unique(a[0])
+    45 -> {
+      if a[0].is_array() {
+        var out: List[jsonvalue.Value] = []
+        for i in 0..a[0].len() {
+          out.push(jsonvalue.int(i))
+        }
+        return jsonvalue.array(out)
+      }
+      jsonvalue.strings(a[0].keys())
+    }
+    46 -> jsonvalue.array(a[0].items())
+    47 -> sliced(cx, a, at)
+    48 -> {
+      var out: List[jsonvalue.Value] = []
+      let path = show(cx, a[1], at)
+      for x in a[0].items() {
+        out.push(dig(x, path))
+      }
+      jsonvalue.array(out)
+    }
+    49 -> {
+      var out: List[jsonvalue.Value] = []
+      let path = show(cx, a[1], at)
+      for x in a[0].items() {
+        let v = dig(x, path)
+        let keep = if a.len() > 2 { loose_equal(v, a[2]) } else { truthy(v) }
+        if keep {
+          out.push(x)
+        }
+      }
+      jsonvalue.array(out)
+    }
+    50 -> jsonvalue.bool(holds(cx, a[0], a[1], at))
+    51 -> jsonvalue.bool(s.starts_with(show(cx, a[1], at)))
+    52 -> jsonvalue.bool(s.ends_with(show(cx, a[1], at)))
+    53 -> jsonvalue.bool(holds(cx, a[1], a[0], at))
+    54 -> jsonvalue.bool(unwrap(a[0]).has(key_text(a[1])))
+    55 -> jsonvalue.bool(a[1].has(key_text(a[0])))
+    56 -> range_of(cx, a, at)
+    57 -> jsonvalue.string(slug(s, text_arg(cx, a, 1, "-", at)))
+    58 -> jsonvalue.string(url_encode(s))
+    59 -> jsonvalue.int(words_of(s).len())
+    60 -> {
+      let n = int_arg(cx, a, 1, 0, at)
+      too_big(cx, s.len() * (if n > 0 { n } else { 0 }), at)
+      var parts: List[String] = []
+      for _i in 0..n {
+        parts.push(s)
+      }
+      jsonvalue.string(parts.join(""))
+    }
+    61 -> jsonvalue.string(pad(cx, s, int_arg(cx, a, 1, 0, at), text_arg(cx, a, 2, " ", at), text_arg(cx, a, 3, "right", at), at))
+    62 -> {
+      let n = numeric(a[0]) ?? "0"
+      let one = text_arg(cx, a, 1, "", at)
+      let many = text_arg(cx, a, 2, one + "s", at)
+      let fr = o.locale.starts_with("fr")
+      let singular = if fr { jsonvalue.compare_numbers(n, "-2") > 0 and jsonvalue.compare_numbers(n, "2") < 0 } else { jsonvalue.compare_numbers(n, "1") == 0 or jsonvalue.compare_numbers(n, "-1") == 0 }
+      jsonvalue.string(if singular { one } else { many })
+    }
+    63 -> jsonvalue.string(show(cx, a[0], at))
+    64 -> jsonvalue.int(int_arg(cx, [jsonvalue.string(numeric(a[0]) ?? "0")], 0, 0, at))
+    65 -> jsonvalue.float((numeric(a[0]) ?? "0").to_float() ?? 0.0)
+    66 -> jsonvalue.bool(truthy(a[0]))
+    67 -> jsonvalue.bool((a[0].is_number() or a[0].is_string()) and (numeric(a[0]) ?? "") != "")
+    68 -> jsonvalue.bool((a[0].is_array() or a[0].is_object()) and marker(a[0]) == "")
+    69 -> jsonvalue.bool(a[0].is_string())
+    70 -> jsonvalue.bool(a[0].is_null())
+    71 -> jsonvalue.string(a[0].kind())
+    74 -> jsonvalue.string(in_zone(cx, time.now(), true).iso())
+    75 -> chunked(cx, a[0], int_arg(cx, a, 1, 0, at), at)
+    76 -> merged(cx, a, at)
+    77 -> {
+      let v = dig(unwrap(a[0]), show(cx, a[1], at))
+      if v.is_null() and a.len() > 2 {
+        return a[2]
+      }
+      v
+    }
+    78 -> jsonvalue.string(sprintf(cx, a, at))
+    79 -> jsonvalue.string(file_size(cx, a[0], at))
+    80 -> jsonvalue.string(wrap(s, int_arg(cx, a, 1, 75, at), text_arg(cx, a, 2, "\n", at)))
+    81 -> picked(cx, a, true, at)
+    82 -> picked(cx, a, false, at)
+    93 -> {
+      let text = jsonvalue.encode_with(a[0], jsonvalue.EncodeOptions(indent: if a.len() > 1 and truthy(a[1]) { "    " } else { "" }, escape_html: true))
+      safe(text.replace("'", "\\u0027"))
+    }
+    94 -> safe("class=\"{html_escape(class_list(cx, a[0], at))}\"")
+    95 -> safe("style=\"{html_escape(style_list(cx, a[0], at))}\"")
+    96 -> safe(if truthy(a[1]) { show(cx, a[0], at) } else { "" })
+    _ -> bad_value(cx, at, "unknown function number {id}")
+  }
+}
+
+// $attributes as the object of attributes it holds; other values as they are.
+private fn unwrap(v: jsonvalue.Value) -> jsonvalue.Value {
+  if marker(v) == ATTRS {
+    return v.get(ATTRS) ?? jsonvalue.Null
+  }
+  v
+}
+
+// How many characters text has, or items a list or object has.
+private fn size_of(cx: Cx, v: jsonvalue.Value, at: Int) -> Int! {
+  if v.is_array() or v.is_object() and marker(v) == "" {
+    return v.len()
+  }
+  cp_count(show(cx, v, at))
+}
+
+// Items joined with `sep`.
+private fn join_values(cx: Cx, v: jsonvalue.Value, sep: String, at: Int) -> String! {
+  var parts: List[String] = []
+  for x in v.items() {
+    parts.push(show(cx, x, at))
+  }
+  parts.join(sep)
+}
+
+// Text cut at `sep` (into characters when it's "").
+private fn split_text(s: String, sep: String) -> jsonvalue.Value {
+  if sep == "" {
+    return jsonvalue.strings(chars(s))
+  }
+  jsonvalue.strings(s.split(sep))
+}
+
+// replace(s, from, to), or replace(s, ['from' => 'to', ...]).
+private fn replace_in(cx: Cx, a: List[jsonvalue.Value], at: Int) -> jsonvalue.Value! {
+  var s = show(cx, a[0], at)
+  if a.len() == 2 {
+    for k in a[1].keys() {
+      if k != "" {
+        s = s.replace(k, show(cx, a[1].get(k) ?? jsonvalue.Null, at))
+      }
+    }
+    return jsonvalue.string(s)
+  }
+  let from = show(cx, a[1], at)
+  if from == "" {
+    return jsonvalue.string(s)
+  }
+  jsonvalue.string(s.replace(from, show(cx, a[2], at)))
+}
+
+// PHP's str_replace(search, replace, subject), with lists too.
+private fn str_replace(cx: Cx, search: jsonvalue.Value, rep: jsonvalue.Value, subject: jsonvalue.Value, at: Int) -> jsonvalue.Value! {
+  var s = show(cx, subject, at)
+  let froms = if search.is_array() { search.items() } else { [search] }
+  for i in 0..froms.len() {
+    let from = show(cx, froms[i], at)
+    let to = if rep.is_array() { show(cx, rep.at(i) ?? jsonvalue.Null, at) } else { show(cx, rep, at) }
+    if from != "" {
+      s = s.replace(from, to)
+    }
+  }
+  jsonvalue.string(s)
+}
+
+// The smallest (-1) or largest (1) of a list, or of the values given.
+private fn extreme(cx: Cx, a: List[jsonvalue.Value], dir: Int, at: Int) -> jsonvalue.Value! {
+  let list = if a.len() == 1 { a[0].items() } else { a }
+  if list.len() == 0 {
+    return jsonvalue.Null
+  }
+  var best = list[0]
+  for x in list {
+    if compare(cx, x, best, at) == dir {
+      best = x
+    }
+  }
+  best
+}
+
+// A value at a dotted path (order.city, lines.0.qty), or null.
+private fn dig(v: jsonvalue.Value, path: String) -> jsonvalue.Value {
+  var cur = v
+  for step in path.split(".") {
+    let next = if cur.is_array() { cur.at(step.to_int() ?? -1) } else { cur.get(step) }
+    match next {
+      some(x) -> cur = x
+      none -> return jsonvalue.Null
+    }
+  }
+  cur
+}
+
+// The first or last item, character, or member's value.
+private fn pick_end(v: jsonvalue.Value, first: Bool) -> jsonvalue.Value {
+  match v {
+    Str(s) -> {
+      let cs = chars(s)
+      if cs.len() == 0 {
+        return jsonvalue.string("")
+      }
+      jsonvalue.string(if first { cs[0] } else { cs[cs.len() - 1] })
+    }
+    _ -> {
+      let items = v.items()
+      if items.len() == 0 {
+        return jsonvalue.Null
+      }
+      if first { items[0] } else { items[items.len() - 1] }
+    }
+  }
+}
+
+// A list backwards, or text character by character backwards.
+private fn reversed(v: jsonvalue.Value) -> jsonvalue.Value {
+  match v {
+    Str(s) -> {
+      let cs = chars(s)
+      var out: List[String] = []
+      var i = cs.len() - 1
+      while i >= 0 {
+        out.push(cs[i])
+        i -= 1
+      }
+      jsonvalue.string(out.join(""))
+    }
+    _ -> {
+      let items = v.items()
+      var out: List[jsonvalue.Value] = []
+      var i = items.len() - 1
+      while i >= 0 {
+        out.push(items[i])
+        i -= 1
+      }
+      jsonvalue.array(out)
+    }
+  }
+}
+
+// A list in order (by `path` when it isn't ""), stable: insertion into a sorted list.
+private fn sorted(cx: Cx, v: jsonvalue.Value, path: String, at: Int) -> jsonvalue.Value! {
+  var out: List[jsonvalue.Value] = []
+  for x in v.items() {
+    let kx = if path == "" { x } else { dig(x, path) }
+    var place = out.len()
+    var i = out.len() - 1
+    while i >= 0 {
+      let ki = if path == "" { out[i] } else { dig(out[i], path) }
+      if compare(cx, kx, ki, at) >= 0 {
+        break
+      }
+      place = i
+      i -= 1
+    }
+    out = insert_at(out, place, x)
+  }
+  jsonvalue.array(out)
+}
+
+private fn insert_at(list: List[jsonvalue.Value], at: Int, v: jsonvalue.Value) -> List[jsonvalue.Value] {
+  var out: List[jsonvalue.Value] = []
+  for i in 0..list.len() {
+    if i == at {
+      out.push(v)
+    }
+    out.push(list[i])
+  }
+  if at == list.len() {
+    out.push(v)
+  }
+  out
+}
+
+// A list without repeated items (the first of each stays).
+private fn unique(v: jsonvalue.Value) -> jsonvalue.Value {
+  var out: List[jsonvalue.Value] = []
+  for x in v.items() {
+    var seen = false
+    for y in out {
+      if strict_equal(x, y) {
+        seen = true
+      }
+    }
+    if not seen {
+      out.push(x)
+    }
+  }
+  jsonvalue.array(out)
+}
+
+// slice(list or text, start, length): a negative start counts from the end.
+private fn sliced(cx: Cx, a: List[jsonvalue.Value], at: Int) -> jsonvalue.Value! {
+  let is_text = a[0].is_string()
+  let cs = if is_text { chars(a[0].as_string() ?? "") } else { [] }
+  let items = a[0].items()
+  let n = if is_text { cs.len() } else { items.len() }
+  var start = int_arg(cx, a, 1, 0, at)
+  if start < 0 {
+    start = if start + n < 0 { 0 } else { start + n }
+  }
+  if start > n {
+    start = n
+  }
+  var end = n
+  if a.len() > 2 {
+    let len = int_arg(cx, a, 2, 0, at)
+    end = if len < 0 { n + len } else { start + len }
+    end = if end > n { n } else if end < start { start } else { end }
+  }
+  if is_text {
+    var out: List[String] = []
+    for i in start..end {
+      out.push(cs[i])
+    }
+    return jsonvalue.string(out.join(""))
+  }
+  var out: List[jsonvalue.Value] = []
+  for i in start..end {
+    out.push(items[i])
+  }
+  jsonvalue.array(out)
+}
+
+// range(n) is 0 to n-1; range(a, b) and range(a, b, step) include b, as PHP's.
+private fn range_of(cx: Cx, a: List[jsonvalue.Value], at: Int) -> jsonvalue.Value! {
+  let one = a.len() == 1
+  let from = if one { 0 } else { int_arg(cx, a, 0, 0, at) }
+  let to = if one { int_arg(cx, a, 0, 0, at) - 1 } else { int_arg(cx, a, 1, 0, at) }
+  var step = int_arg(cx, a, 2, 1, at)
+  if step == 0 {
+    return bad_value(cx, at, "range needs a step other than 0")
+  }
+  if step < 0 {
+    step = 0 - step
+  }
+  let span = if to >= from { to - from } else { from - to }
+  if span / step + 1 > cx.eng.options.max_loop {
+    return bad_value(cx, at, "this range has more than max_loop ({cx.eng.options.max_loop}) numbers")
+  }
+  var out: List[jsonvalue.Value] = []
+  if one and to < from {
+    return jsonvalue.array(out)
+  }
+  var k = from
+  while (to >= from and k <= to) or (to < from and k >= to) {
+    out.push(jsonvalue.int(k))
+    k = if to >= from { k + step } else { k - step }
+  }
+  jsonvalue.array(out)
+}
+
+// A list in pieces of n items.
+private fn chunked(cx: Cx, v: jsonvalue.Value, n: Int, at: Int) -> jsonvalue.Value! {
+  if n < 1 {
+    return bad_value(cx, at, "chunk needs a size of 1 or more")
+  }
+  var out: List[jsonvalue.Value] = []
+  var piece: List[jsonvalue.Value] = []
+  for x in v.items() {
+    piece.push(x)
+    if piece.len() == n {
+      out.push(jsonvalue.array(piece))
+      piece = []
+    }
+  }
+  if piece.len() > 0 {
+    out.push(jsonvalue.array(piece))
+  }
+  jsonvalue.array(out)
+}
+
+/*
+  merge(a, b, ...): lists one after the other, objects key by key (the
+  later wins). On $attributes, Blade's merge: classes are joined, the
+  attributes given win over the defaults.
+*/
+private fn merged(cx: Cx, a: List[jsonvalue.Value], at: Int) -> jsonvalue.Value! {
+  if marker(a[0]) == ATTRS {
+    var out = (a[0].get(ATTRS) ?? jsonvalue.empty_object())
+    let defaults = if a.len() > 1 { a[1] } else { jsonvalue.empty_object() }
+    for k in defaults.keys() {
+      let d = defaults.get(k) ?? jsonvalue.Null
+      match out.get(k) {
+        some(v) -> {
+          if k == "class" {
+            out = out.with(k, jsonvalue.string("{show(cx, d, at)} {show(cx, v, at)}"))
+          }
+        }
+        none -> out = out.with(k, d)
+      }
+    }
+    return attributes(out.as_object() ?? jsonvalue.Fields())
+  }
+  if a[0].is_array() {
+    var out: List[jsonvalue.Value] = []
+    for x in a {
+      for y in x.items() {
+        out.push(y)
+      }
+    }
+    return jsonvalue.array(out)
+  }
+  var out = jsonvalue.empty_object()
+  for x in a {
+    for k in x.keys() {
+      out = out.with(k, x.get(k) ?? jsonvalue.Null)
+    }
+  }
+  out
+}
+
+// only(obj, 'a', 'b') keeps those keys; except(obj, 'a') drops them. Works on $attributes.
+private fn picked(cx: Cx, a: List[jsonvalue.Value], keep: Bool, at: Int) -> jsonvalue.Value! {
+  let attrs = marker(a[0]) == ATTRS
+  let v = if attrs { a[0].get(ATTRS) ?? jsonvalue.Null } else { a[0] }
+  var names: List[String] = []
+  for k in 1..a.len() {
+    if a[k].is_array() {
+      for x in a[k].items() {
+        names.push(show(cx, x, at))
+      }
+    } else {
+      names.push(show(cx, a[k], at))
+    }
+  }
+  var out = jsonvalue.empty_object()
+  for k in v.keys() {
+    if has_text(names, k) == keep {
+      out = out.with(k, v.get(k) ?? jsonvalue.Null)
+    }
+  }
+  if attrs {
+    return attributes(out.as_object() ?? jsonvalue.Fields())
+  }
+  out
+}
+
+// @class(['p-4', 'font-bold' => $active]): the names whose condition holds.
+private fn class_list(cx: Cx, v: jsonvalue.Value, at: Int) -> String! {
+  kept(cx, v, at).join(" ")
+}
+
+// @style(['color: red', 'font-weight: bold' => $strong]): each ends with ;.
+private fn style_list(cx: Cx, v: jsonvalue.Value, at: Int) -> String! {
+  var out: List[String] = []
+  for p in kept(cx, v, at) {
+    let t = p.trim()
+    out.push(if t.ends_with(";") { t } else { t + ";" })
+  }
+  out.join(" ")
+}
+
+// The entries of @class or @style that are kept: the plain ones, and
+// the keys whose value is true.
+private fn kept(cx: Cx, v: jsonvalue.Value, at: Int) -> List[String]! {
+  var parts: List[String] = []
+  let keys = v.keys()
+  let items = v.items()
+  for k in 0..items.len() {
+    if keys.len() == 0 or is_digits(keys[k]) {
+      parts.push(show(cx, items[k], at))
+    } else if truthy(items[k]) {
+      parts.push(keys[k])
+    }
+  }
+  parts
+}
+
+/*
+  format('%s ordered %d items for %.2f', ...): %s text, %d a whole
+  number, %f / %.2f a number with decimals (the locale's mark), %% a %.
+*/
+private fn sprintf(cx: Cx, a: List[jsonvalue.Value], at: Int) -> String! {
+  let f = show(cx, a[0], at)
+  var parts: List[String] = []
+  var next = 1
+  var i = 0
+  var from = 0
+  while i < f.len() {
+    if f.byte(i) != 37 or i + 1 >= f.len() {
+      i += 1
+      continue
+    }
+    parts.push(f.slice(from, i))
+    var k = i + 1
+    var places = 6
+    if f.byte(k) == 46 {
+      var e = k + 1
+      while e < f.len() and f.byte(e) >= 48 and f.byte(e) <= 57 {
+        e += 1
+      }
+      places = f.slice(k + 1, e).to_int() ?? 0
+      k = e
+    }
+    let c = if k < f.len() { f.byte(k) } else { 0 }
+    if c == 37 {
+      parts.push("%")
+    } else {
+      if next >= a.len() {
+        return bad_text(cx, at, "format has more % than values")
+      }
+      let v = a[next]
+      next += 1
+      if c == 100 {
+        parts.push("{int_arg(cx, [v], 0, 0, at)}")
+      } else if c == 102 {
+        parts.push(number_text(cx, v, places, decimal_mark(cx.eng.options), "", at))
+      } else if c == 115 {
+        parts.push(show(cx, v, at))
+      } else {
+        return bad_text(cx, at, "format knows %s, %d, %f and %%")
+      }
+    }
+    i = k + 1
+    from = i
+  }
+  parts.push(f.slice(from, f.len()))
+  parts.join("")
+}
+
+// A size in bytes as text: 1,5 MB (powers of 1000, as Jinja's filesizeformat).
+private fn file_size(cx: Cx, v: jsonvalue.Value, at: Int) -> String! {
+  let n = (numeric(v) ?? "0").to_float() ?? 0.0
+  let units = ["kB", "MB", "GB", "TB", "PB"]
+  if n.abs() < 1000.0 {
+    return "{n.round().to_int() ?? 0} bytes"
+  }
+  var x = n / 1000.0
+  var u = 0
+  while x.abs() >= 1000.0 and u < units.len() - 1 {
+    x = x / 1000.0
+    u += 1
+  }
+  let text = number_text(cx, jsonvalue.float(x), 1, decimal_mark(cx.eng.options), "", at)
+  "{text} {units[u]}"
+}
+
+// ================================================================ text helpers
+
+// Is `s` in the list?
+private fn has_text(list: List[String], s: String) -> Bool {
+  for x in list {
+    if x == s {
+      return true
+    }
+  }
+  false
+}
+
+private fn is_digits(s: String) -> Bool {
+  if s == "" {
+    return false
+  }
+  for i in 0..s.len() {
+    if s.byte(i) < 48 or s.byte(i) > 57 {
+      return false
+    }
+  }
+  true
+}
+
+// How many bytes the character starting with byte `b` takes.
+private fn cp_size(b: Int) -> Int {
+  if b < 0xC0 {
+    return 1
+  }
+  if b < 0xE0 {
+    return 2
+  }
+  if b < 0xF0 { 3 } else { 4 }
+}
+
+// How many characters (code points) the text has.
+private fn cp_count(s: String) -> Int {
+  var n = 0
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    if b < 0x80 or b >= 0xC0 {
+      n += 1
+    }
+  }
+  n
+}
+
+// The text's characters, one string each.
+private fn chars(s: String) -> List[String] {
+  var out: List[String] = []
+  var i = 0
+  while i < s.len() {
+    let e = if i + cp_size(s.byte(i)) > s.len() { s.len() } else { i + cp_size(s.byte(i)) }
+    out.push(s.slice(i, e))
+    i = e
+  }
+  out
+}
+
+// The code point of one character.
+private fn cp_of(ch: String) -> Int {
+  let b = ch.byte(0)
+  if ch.len() == 1 {
+    return b
+  }
+  var cp = if ch.len() == 2 { b % 32 } else if ch.len() == 3 { b % 16 } else { b % 8 }
+  for k in 1..ch.len() {
+    cp = cp * 64 + ch.byte(k) % 64
+  }
+  cp
+}
+
+// One code point as text.
+private fn cp_text(cp: Int) -> String {
+  var bytes: List[Int] = []
+  if cp < 0x80 {
+    bytes = [cp]
+  } else if cp < 0x800 {
+    bytes = [0xC0 + cp / 64, 0x80 + cp % 64]
+  } else if cp < 0x10000 {
+    bytes = [0xE0 + cp / 4096, 0x80 + cp / 64 % 64, 0x80 + cp % 64]
+  } else {
+    bytes = [0xF0 + cp / 262144, 0x80 + cp / 4096 % 64, 0x80 + cp / 64 % 64, 0x80 + cp % 64]
+  }
+  String.from_bytes(bytes) ?? ""
+}
+
+// Upper case of a code point: ASCII, Latin-1, Œ and Ÿ.
+private fn up_cp(cp: Int) -> Int {
+  if cp >= 97 and cp <= 122 or cp >= 0xE0 and cp <= 0xFE and cp != 0xF7 {
+    return cp - 32
+  }
+  if cp == 0xFF {
+    return 0x178
+  }
+  if cp == 0x153 { 0x152 } else { cp }
+}
+
+private fn down_cp(cp: Int) -> Int {
+  if cp >= 65 and cp <= 90 or cp >= 0xC0 and cp <= 0xDE and cp != 0xD7 {
+    return cp + 32
+  }
+  if cp == 0x178 {
+    return 0xFF
+  }
+  if cp == 0x152 { 0x153 } else { cp }
+}
+
+// Is the text only ASCII?
+private fn ascii(s: String) -> Bool {
+  for i in 0..s.len() {
+    if s.byte(i) >= 128 {
+      return false
+    }
+  }
+  true
+}
+
+// Upper or lower case (ASCII and the Latin letters of French, Spanish,
+// Portuguese and German).
+private fn case_map(s: String, up: Bool) -> String {
+  if ascii(s) {
+    return if up { s.upper() } else { s.lower() }
+  }
+  var out: List[String] = []
+  for ch in chars(s) {
+    let cp = cp_of(ch)
+    let m = if up { up_cp(cp) } else { down_cp(cp) }
+    out.push(if m == cp { ch } else { cp_text(m) })
+  }
+  out.join("")
+}
+
+// The first character in upper (or lower) case, the rest as it is.
+private fn first_up(s: String) -> String {
+  if s == "" {
+    return s
+  }
+  let e = cp_size(s.byte(0))
+  case_map(s.slice(0, e), true) + s.slice(e, s.len())
+}
+
+private fn first_down(s: String) -> String {
+  if s == "" {
+    return s
+  }
+  let e = cp_size(s.byte(0))
+  case_map(s.slice(0, e), false) + s.slice(e, s.len())
+}
+
+/*
+  Each word with a capital: after a space, a hyphen, a slash, a
+  parenthesis or a quote. `lower_rest` lowers the other letters (title);
+  without it they stay (ucwords).
+*/
+private fn title_case(s: String, lower_rest: Bool) -> String {
+  var out: List[String] = []
+  var start = true
+  for ch in chars(s) {
+    if start {
+      out.push(case_map(ch, true))
+    } else if lower_rest {
+      out.push(case_map(ch, false))
+    } else {
+      out.push(ch)
+    }
+    start = " \t\n\r-/(\"".contains(ch)
+  }
+  out.join("")
+}
+
+// The text without the characters of `set` at its start and/or end.
+private fn trim_chars(s: String, set: String, left: Bool, right: Bool) -> String {
+  let cs = chars(s)
+  var a = 0
+  var b = cs.len()
+  while left and a < b and set.contains(cs[a]) {
+    a += 1
+  }
+  while right and b > a and set.contains(cs[b - 1]) {
+    b -= 1
+  }
+  var out: List[String] = []
+  for i in a..b {
+    out.push(cs[i])
+  }
+  out.join("")
+}
+
+// The first n characters, then `end`, when the text is longer.
+private fn cut(s: String, n: Int, end: String) -> String {
+  let cs = chars(s)
+  if cs.len() <= n {
+    return s
+  }
+  var out: List[String] = []
+  for i in 0..(if n > 0 { n } else { 0 }) {
+    out.push(cs[i])
+  }
+  out.join("").trim() + end
+}
+
+// The words of a text (split at spaces, tabs and line breaks).
+private fn words_of(s: String) -> List[String] {
+  var out: List[String] = []
+  for w in s.replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") {
+    if w != "" {
+      out.push(w)
+    }
+  }
+  out
+}
+
+// The first n words, then `end`, when there are more.
+private fn first_words(s: String, n: Int, end: String) -> String {
+  let ws = words_of(s)
+  if ws.len() <= n {
+    return s
+  }
+  var out: List[String] = []
+  for i in 0..(if n > 0 { n } else { 0 }) {
+    out.push(ws[i])
+  }
+  out.join(" ") + end
+}
+
+// Lines of at most `width` characters, broken between words.
+private fn wrap(s: String, width: Int, brk: String) -> String {
+  var lines: List[String] = []
+  var line: List[String] = []
+  var len = 0
+  for w in words_of(s) {
+    let n = cp_count(w)
+    if line.len() > 0 and len + 1 + n > width {
+      lines.push(line.join(" "))
+      line = []
+      len = 0
+    }
+    len += if line.len() > 0 { n + 1 } else { n }
+    line.push(w)
+  }
+  if line.len() > 0 {
+    lines.push(line.join(" "))
+  }
+  lines.join(brk)
+}
+
+// Text padded to `n` characters with `with`, on the "left", "right" or "both".
+private fn pad(cx: Cx, s: String, n: Int, with: String, side: String, at: Int) -> String! {
+  let have = cp_count(s)
+  if with == "" {
+    return bad_text(cx, at, "pad needs something to pad with")
+  }
+  too_big(cx, n, at)
+  if have >= n {
+    return s
+  }
+  let missing_n = n - have
+  let left = if side == "left" { missing_n } else if side == "both" { missing_n / 2 } else { 0 }
+  fill(with, left) + s + fill(with, missing_n - left)
+}
+
+// `with` repeated to make n characters.
+private fn fill(with: String, n: Int) -> String {
+  let cs = chars(with)
+  var out: List[String] = []
+  for i in 0..n {
+    out.push(cs[i % cs.len()])
+  }
+  out.join("")
+}
+
+// Latin-1 letters without their accents, from U+00C0 on.
+let PLAIN = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiiidnooooo/ouuuuyty"
+
+// A letter without its accent (é → e, Ç → C, œ → oe); others as they are.
+private fn unaccent(ch: String) -> String {
+  let cp = cp_of(ch)
+  if cp >= 0xC0 and cp <= 0xFF {
+    return PLAIN.slice(cp - 0xC0, cp - 0xBF)
+  }
+  if cp == 0x153 {
+    return "oe"
+  }
+  if cp == 0x152 {
+    return "OE"
+  }
+  if cp == 0x178 { "Y" } else { ch }
+}
+
+// "Rue Saint-Denis, Montréal" → "rue-saint-denis-montreal".
+private fn slug(s: String, sep: String) -> String {
+  var out: List[String] = []
+  var gap = false
+  for ch in chars(case_map(s, false)) {
+    let c = unaccent(ch)
+    if c.len() >= 1 and ascii(c) and is_ident(c.byte(0)) and c != "_" {
+      if gap and out.len() > 0 {
+        out.push(sep)
+      }
+      out.push(c.lower())
+      gap = false
+    } else {
+      gap = true
+    }
+  }
+  out.join("")
+}
+
+// Percent-encoding (RFC 3986): letters, digits and - _ . ~ stay.
+private fn url_encode(s: String) -> String {
+  let hex = "0123456789ABCDEF"
+  var out: List[String] = []
+  for i in 0..s.len() {
+    let b = s.byte(i)
+    if is_ident(b) or b == 45 or b == 46 or b == 126 {
+      out.push(s.slice(i, i + 1))
+    } else {
+      out.push("%" + hex.slice(b / 16, b / 16 + 1) + hex.slice(b % 16, b % 16 + 1))
+    }
+  }
+  out.join("")
+}
+
+// ================================================================ numbers and dates
+
+let LOCALES = ["fr-CA", "en-CA", "en-US", "fr-FR"]
+let DECIMAL_MARKS = [",", ".", ".", ","]
+let GROUP_MARKS = [" ", ",", ",", " "]
+let MONEY = ["%s $", "$%s", "$%s", "%s €"]
+let MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"]
+let MONTHS_FR_SHORT = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."]
+let MONTHS_EN = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+let MONTHS_EN_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+let DAYS_FR = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
+let DAYS_FR_SHORT = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."]
+let DAYS_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+let DAYS_EN_SHORT = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+// The locale's place in the tables, or -1.
+private fn locale_index(locale: String) -> Int {
+  for i in 0..LOCALES.len() {
+    if LOCALES[i] == locale {
+      return i
+    }
+  }
+  -1
+}
+
+private fn decimal_mark(o: Options) -> String {
+  o.decimal_mark ?? DECIMAL_MARKS[locale_index(o.locale)]
+}
+
+private fn group_mark(o: Options) -> String {
+  o.group_mark ?? GROUP_MARKS[locale_index(o.locale)]
+}
+
+/*
+  A number with `places` decimals (rounded half away from zero, as PHP's
+  number_format), the decimal mark and a mark between groups of three.
+*/
+private fn number_text(cx: Cx, v: jsonvalue.Value, places: Int, dec: String, group: String, at: Int) -> String! {
+  let t = numeric(v) ?? ""
+  if t == "" or v.is_null() or v.is_bool() {
+    return bad_text(cx, at, "expected a number, not {v.kind()}")
+  }
+  let p = if places < 0 { 0 } else if places > 20 { 20 } else { places }
+  let body = match small_decimal(t) {
+    some(d) -> "{d.round(p)}"
+    none -> (t.to_float() ?? 0.0).fixed(p)
+  }
+  let negative = body.starts_with("-")
+  let digits = if negative { body.slice(1, body.len()) } else { body }
+  let dot = digits.find(".") ?? digits.len()
+  let whole = digits.slice(0, dot)
+  var groups: List[String] = []
+  var end = whole.len()
+  while end > 0 {
+    let start = if end > 3 { end - 3 } else { 0 }
+    groups = prepend(groups, whole.slice(start, end))
+    end = start
+  }
+  var out = groups.join(group)
+  if dot < digits.len() {
+    out = out + dec + digits.slice(dot + 1, digits.len())
+  }
+  if negative and digit_sum(digits) > 0 {
+    out = "-" + out
+  }
+  out
+}
+
+private fn prepend(list: List[String], s: String) -> List[String] {
+  var out = [s]
+  for x in list {
+    out.push(x)
+  }
+  out
+}
+
+// The sum of the digits (0 when the number is zero).
+private fn digit_sum(t: String) -> Int {
+  var n = 0
+  for i in 0..t.len() {
+    if t.byte(i) >= 49 and t.byte(i) <= 57 {
+      n += 1
+    }
+  }
+  n
+}
+
+// Money the locale's way: 1 234,56 $ in fr-CA, $1,234.56 in en-CA.
+private fn money_text(cx: Cx, v: jsonvalue.Value, places: Int, at: Int) -> String! {
+  let o = cx.eng.options
+  let n = number_text(cx, v, places, decimal_mark(o), group_mark(o), at)
+  let pattern = o.money_format ?? MONEY[locale_index(o.locale)]
+  if n.starts_with("-") {
+    return "-" + pattern.replace("%s", n.slice(1, n.len()))
+  }
+  pattern.replace("%s", n)
+}
+
+// round (mode 0), floor (1), ceil (2) or abs (3).
+private fn rounded(cx: Cx, v: jsonvalue.Value, places: Int, mode: Int, at: Int) -> jsonvalue.Value! {
+  let t = numeric(v) ?? ""
+  if t == "" {
+    return bad_value(cx, at, "expected a number, not {v.kind()}")
+  }
+  let p = if places < 0 { 0 } else if places > 20 { 20 } else { places }
+  match small_decimal(t) {
+    some(d) -> {
+      let r = if mode == 0 { d.round(p) } else if mode == 1 { d.floor(0) } else if mode == 2 { d.ceil(0) } else { d.abs() }
+      jsonvalue.decimal(r)
+    }
+    none -> {
+      let x = t.to_float() ?? 0.0
+      let r = if mode == 0 { x.round() } else if mode == 1 { x.floor() } else if mode == 2 { x.ceil() } else { x.abs() }
+      jsonvalue.float(r)
+    }
+  }
+}
+
+// A moment seen from the engine's zone (not for dates without a time).
+private fn in_zone(cx: Cx, t: time.Time, has_time: Bool) -> time.Time {
+  match cx.eng.zone {
+    some(z) -> if has_time { t.in_zone(z) } else { t }
+    none -> t
+  }
+}
+
+/*
+  A date as text: from ISO text ("2026-12-17T14:30:00Z", "2026-12-17") or
+  a Unix timestamp in seconds, with Moment.js tokens, month and day names
+  in the locale's language.
+*/
+private fn date_text(cx: Cx, v: jsonvalue.Value, layout: String, at: Int) -> String! {
+  var t = time.from_unix(0)
+  var has_time = true
+  match v {
+    Number(_) -> {
+      let secs = int_arg(cx, [v], 0, 0, at)
+      if secs > 9000000000 or secs < -9000000000 {
+        return bad_text(cx, at, "the timestamp {secs} is out of range")
+      }
+      t = time.from_unix(secs)
+    }
+    Str(s) -> {
+      t = time.parse(s) catch {
+        return bad_text(cx, at, "\"{s}\" isn't a date (ISO 8601: 2026-12-17 or 2026-12-17T14:30:00Z)")
+      }
+      has_time = s.contains(":")
+    }
+    _ -> return bad_text(cx, at, "a date must be text or a timestamp, not {v.kind()}")
+  }
+  t = in_zone(cx, t, has_time)
+  t.format(localized(layout, t, cx.eng.options.locale))
+}
+
+// The layout with month and day names written out in the locale's language.
+private fn localized(layout: String, t: time.Time, locale: String) -> String {
+  let fr = locale.starts_with("fr")
+  var out: List[String] = []
+  var i = 0
+  var from = 0
+  while i < layout.len() {
+    let c = layout.byte(i)
+    var name = ""
+    var len = 0
+    if c == 91 {
+      let close = find_plain(layout, i, "]")
+      i = if close < 0 { layout.len() } else { close + 1 }
+      continue
+    }
+    if at_word(layout, i, "MMMM") {
+      name = if fr { MONTHS_FR[t.month() - 1] } else { MONTHS_EN[t.month() - 1] }
+      len = 4
+    } else if at_word(layout, i, "MMM") {
+      name = if fr { MONTHS_FR_SHORT[t.month() - 1] } else { MONTHS_EN_SHORT[t.month() - 1] }
+      len = 3
+    } else if at_word(layout, i, "dddd") {
+      name = if fr { DAYS_FR[t.weekday() - 1] } else { DAYS_EN[t.weekday() - 1] }
+      len = 4
+    } else if at_word(layout, i, "ddd") {
+      name = if fr { DAYS_FR_SHORT[t.weekday() - 1] } else { DAYS_EN_SHORT[t.weekday() - 1] }
+      len = 3
+    }
+    if len == 0 {
+      i += 1
+      continue
+    }
+    out.push(layout.slice(from, i))
+    out.push("[{name}]")
+    i += len
+    from = i
+  }
+  out.push(layout.slice(from, layout.len()))
+  out.join("")
+}
+
+// ================================================================ HTML and SMS
+
+// Text made safe inside HTML: & < > " ' as entities, as Laravel's e().
+fn escape_html(s: String) -> String {
+  html_escape(s)
+}
+
+private fn html_escape(s: String) -> String {
+  var parts: List[String] = []
+  var from = 0
+  for i in 0..s.len() {
+    let c = s.byte(i)
+    let rep = if c == 38 { "&amp;" } else if c == 60 { "&lt;" } else if c == 62 { "&gt;" } else if c == 34 { "&quot;" } else if c == 39 { "&#039;" } else { "" }
+    if rep != "" {
+      parts.push(s.slice(from, i))
+      parts.push(rep)
+      from = i + 1
+    }
+  }
+  if from == 0 {
+    return s
+  }
+  parts.push(s.slice(from, s.len()))
+  parts.join("")
+}
+
+// Tags that end a line when tags are taken out for plain text.
+let LINE_TAGS = " br br/ /p /div /li /tr /h1 /h2 /h3 /h4 /h5 /h6 /table /ul /ol "
+
+// The text without HTML tags; with `lines`, <br>, </p> and the like become line breaks.
+private fn strip_tags(s: String, lines: Bool) -> String {
+  var parts: List[String] = []
+  var from = 0
+  var i = 0
+  while i < s.len() {
+    let next = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+    if s.byte(i) != 60 or not (is_ident(next) or next == 47 or next == 33) {
+      i += 1
+      continue
+    }
+    let close = find_plain(s, i, ">")
+    if close < 0 {
+      break
+    }
+    parts.push(s.slice(from, i))
+    let name = s.slice(i + 1, close).trim().lower().split(" ")[0]
+    if lines and LINE_TAGS.contains(" {name} ") {
+      parts.push("\n")
+    }
+    i = close + 1
+    from = i
+  }
+  parts.push(s.slice(from, s.len()))
+  parts.join("")
+}
+
+// The few entities left after tags go, as characters.
+private fn decode_entities(s: String) -> String {
+  if not s.contains("&") {
+    return s
+  }
+  s.replace("&nbsp;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#039;", "'").replace("&#39;", "'").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+// GSM-7's characters past ASCII; its extension takes two places each.
+let GSM_MORE = "£¥èéùìòÇØøÅåΔΦΓΛΩΠΨΣΘΞÆæßÉ¤¡ÄÖÑÜ§¿äöñüà€"
+let GSM_DOUBLE = "^\{\}\\[~]|€"
+
+// Is the character in the GSM-7 alphabet (basic or extension)?
+private fn gsm_char(ch: String) -> Bool {
+  if ch.len() == 1 {
+    let c = ch.byte(0)
+    return c == 10 or c == 13 or c >= 32 and c <= 126 and c != 96
+  }
+  GSM_MORE.contains(ch)
+}
+
+// Can the whole text go as GSM-7 (160 characters a message)?
+fn is_gsm7(text: String) -> Bool {
+  if ascii(text) and not text.contains("`") and not text.contains("\t") {
+    return true
+  }
+  for ch in chars(text) {
+    if not gsm_char(ch) {
+      return false
+    }
+  }
+  true
+}
+
+/*
+  How many SMS messages the text takes: GSM-7 text fits 160 places in
+  one message (153 each when split; ^ { } \ [ ~ ] | € take two), other
+  text 70 UTF-16 units (67 each when split). 0 for "".
+*/
+fn sms_parts(text: String) -> Int {
+  if text == "" {
+    return 0
+  }
+  var units = 0
+  let gsm = is_gsm7(text)
+  for ch in chars(text) {
+    if gsm {
+      units += if GSM_DOUBLE.contains(ch) { 2 } else { 1 }
+    } else {
+      units += if ch.len() == 4 { 2 } else { 1 }
+    }
+  }
+  let one = if gsm { 160 } else { 70 }
+  let each = if gsm { 153 } else { 67 }
+  if units <= one {
+    return 1
+  }
+  (units + each - 1) / each
+}
+
+// Characters outside GSM-7 and what they become.
+let SMS_FROM = ["’", "‘", "‚", "′", "“", "”", "„", "«", "»", "–", "—", "‐", "−", "…", "•", "`", "œ", "Œ", "Ÿ", "€"]
+let SMS_TO = ["'", "'", "'", "'", "\"", "\"", "\"", "\"", "\"", "-", "-", "-", "-", "...", "-", "'", "oe", "OE", "Y", "€"]
+
+// A character as GSM-7 has it, or a close one.
+private fn to_gsm(ch: String) -> String {
+  if gsm_char(ch) {
+    return ch
+  }
+  let cp = cp_of(ch)
+  if cp == 0xA0 or cp == 0x202F or cp == 0x2009 or cp == 9 {
+    return " "
+  }
+  for i in 0..SMS_FROM.len() {
+    if SMS_FROM[i] == ch {
+      return SMS_TO[i]
+    }
+  }
+  if cp >= 0xC0 and cp <= 0xFF { unaccent(ch) } else { ch }
+}
+
+/*
+  Text for an SMS, what mode "sms" does to the rendered text: HTML tags
+  out (<br> and </p> become line breaks) and entities back to
+  characters, characters outside GSM-7 replaced with close ones
+  (o.sms_gsm7), spaces and tabs collapsed, each line trimmed, at most one
+  empty line in a row, nothing around the whole.
+*/
+fn sms_text(text: String, o: Options) -> String {
+  var s = text
+  if o.sms_strip_tags {
+    s = decode_entities(strip_tags(s, true))
+  }
+  if o.sms_gsm7 and not is_gsm7(s) {
+    var out: List[String] = []
+    for ch in chars(s) {
+      out.push(to_gsm(ch))
+    }
+    s = out.join("")
+  }
+  var lines: List[String] = []
+  var blank = true
+  for line in s.replace("\r\n", "\n").replace("\t", " ").split("\n") {
+    var t = line.trim()
+    while t.contains("  ") {
+      t = t.replace("  ", " ")
+    }
+    if t == "" {
+      if not blank {
+        lines.push("")
+      }
+      blank = true
+    } else {
+      lines.push(t)
+      blank = false
+    }
+  }
+  lines.join("\n").trim()
+}
+
+// ================================================================ failures
+
+// "name:line:column" for a place in a template's text (column in characters).
+private fn place(name: String, s: String, at: Int) -> String {
+  let p = position(s, at)
+  "{name}:{p[0]}:{p[1]}"
+}
+
+// [line, column] of byte `at`, both from 1.
+private fn position(s: String, at: Int) -> List[Int] {
+  var line = 1
+  var col = 1
+  let end = if at > s.len() { s.len() } else { at }
+  for i in 0..end {
+    let b = s.byte(i)
+    if b == 10 {
+      line += 1
+      col = 1
+    } else if b < 0x80 or b >= 0xC0 {
+      col += 1
+    }
+  }
+  [line, col]
+}
+
+private fn fields_of(name: String, s: String, at: Int) -> Map[String, String] {
+  let p = position(s, at)
+  { "template": name, "line": "{p[0]}", "column": "{p[1]}" }
+}
+
+private fn message_at(sx: Src, at: Int, msg: String) -> String {
+  "{place(sx.name, sx.s, at)}: {msg}"
+}
+
+private fn fields_at(sx: Src, at: Int) -> Map[String, String] {
+  fields_of(sx.name, sx.s, at)
+}
+
+private fn fields_at_tpl(cx: Cx, at: Int) -> Map[String, String] {
+  fields_of(cx.tpl.name, cx.tpl.source, at)
+}
+
+// Failures while reading a template, one per result type.
+private fn bad_toks(sx: Src, at: Int, msg: String) -> List[Tok]! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_scanned(sx: Src, at: Int, msg: String) -> Scanned! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_attr(sx: Src, at: Int, msg: String) -> GotAttr! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_template(sx: Src, at: Int, msg: String) -> Template! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_block(sx: Src, at: Int, msg: String) -> Block! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_built(sx: Src, at: Int, msg: String) -> Built! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_expr(sx: Src, at: Int, msg: String) -> Expr! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_exprs(sx: Src, at: Int, msg: String) -> List[Expr]! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_pe(sx: Src, at: Int, msg: String) -> PE! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_name(sx: Src, at: Int, msg: String) -> String! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_assigns(sx: Src, at: Int, msg: String) -> List[Assign]! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+private fn bad_assign(sx: Src, at: Int, msg: String) -> Assign! {
+  return Invalid(message_at(sx, at, msg), fields_at(sx, at))
+}
+
+// Failures while rendering, at a place in the template being rendered.
+private fn bad_step(cx: Cx, at: Int, msg: String) -> Step! {
+  return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: {msg}", fields_at_tpl(cx, at))
+}
+
+private fn bad_value(cx: Cx, at: Int, msg: String) -> jsonvalue.Value! {
+  return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: {msg}", fields_at_tpl(cx, at))
+}
+
+private fn bad_text(cx: Cx, at: Int, msg: String) -> String! {
+  return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: {msg}", fields_at_tpl(cx, at))
+}
+
+private fn bad_bool(cx: Cx, at: Int, msg: String) -> Bool! {
+  return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: {msg}", fields_at_tpl(cx, at))
+}
+
+private fn bad_int(cx: Cx, at: Int, msg: String) -> Int! {
+  return Invalid("{place(cx.tpl.name, cx.tpl.source, at)}: {msg}", fields_at_tpl(cx, at))
+}

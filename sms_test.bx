@@ -1,0 +1,48 @@
+/*
+  sms_test.bx: the text and sms modes, GSM-7 and message counts.
+*/
+
+import template
+
+fn test_text_mode_writes_values_as_they_are() -> ! {
+  let t = template.compile_with("t", 'Bonjour {{ $name }} & {!! $name !!}', template.Options(mode: "text"))?
+  assert_eq(template.render(t, {"name": "<Léa>"})?, "Bonjour <Léa> & <Léa>")
+}
+
+fn test_sms_mode() -> ! {
+  let src = "<p>Bonjour   " + '{{ $name }}' + ",</p>\n\n\n\t<p>votre commande « " + '{{ $item }}' + " » est prête… à  l’hôtel&nbsp;de ville.</p><br>Merci&amp;bye  \n\n\n  fin"
+  let t = template.compile_with("t", src, template.Options(mode: "sms"))?
+  let out = template.render(t, {"name": "Léa", "item": "crème brûlée"})?
+  assert_eq(out, "Bonjour Léa,\n\nvotre commande \" crème brulée \" est prete... à l'hotel de ville.\n\nMerci&bye\n\nfin")
+  assert(template.is_gsm7(out), "gsm")
+  let keep = template.compile_with("t", '<b>ê</b>', template.Options(mode: "sms", sms_gsm7: false, sms_strip_tags: false))?
+  assert_eq(template.render(keep, {"a": 1})?, "<b>ê</b>")
+}
+
+fn test_gsm7_and_parts() {
+  assert(template.is_gsm7("Bonjour à Montréal! \{ok\} €"), "gsm")
+  assert(not template.is_gsm7("crème brûlée"), "not gsm")
+  assert(not template.is_gsm7("a`b"), "backtick")
+  assert(not template.is_gsm7("a\tb"), "tab")
+  assert_eq(template.sms_parts(""), 0)
+  assert_eq(template.sms_parts("a"), 1)
+  assert_eq(template.sms_parts(fill("a", 160)), 1)
+  assert_eq(template.sms_parts(fill("a", 161)), 2)
+  assert_eq(template.sms_parts(fill("€", 80)), 1)
+  assert_eq(template.sms_parts(fill("€", 81)), 2)
+  assert_eq(template.sms_parts(fill("ê", 70)), 1)
+  assert_eq(template.sms_parts(fill("ê", 71)), 2)
+  assert_eq(template.sms_parts(fill("😀", 35)), 1)
+  assert_eq(template.sms_parts(fill("😀", 36)), 2)
+  let o = template.Options()
+  assert_eq(template.sms_text("“Œuvre” — Ÿ • `x` 😀 œ   !", o), "\"OEuvre\" - Y - 'x' 😀 oe !")
+}
+
+// `s` n times.
+fn fill(s: String, n: Int) -> String {
+  var parts: List[String] = []
+  for _i in 0..n {
+    parts.push(s)
+  }
+  parts.join("")
+}

@@ -1,0 +1,198 @@
+/*
+  layout_test.bx: loaders, @include, @extends and sections, stacks,
+  components and slots.
+*/
+
+import jsonvalue
+import template
+
+let ORDER = '{"order": {"id": 42, "name": "Léa", "lines": [{"item": "latte", "cents": 525}, {"item": "croissant", "cents": 375}]}}'
+
+// A failure's kind as text.
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    NotFound -> "NotFound"
+    _ -> "other"
+  }
+}
+
+// An engine over a map of templates.
+fn with_map(m: Map[String, String]) -> template.Engine {
+  template.engine().with_loader(template.from_map(m))
+}
+
+fn render_map(m: Map[String, String], name: String, data: String) -> String! {
+  with_map(m).render_value(name, jsonvalue.parse(data))
+}
+
+fn fails_map(m: Map[String, String], name: String, data: String) -> String {
+  match render_map(m, name, data) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+fn test_a_whole_email_from_a_folder() -> ! {
+  let e = template.engine().with_loader(template.folder("testdata/views")).load("emails.order")?
+  let html = e.render_value("emails.order", jsonvalue.parse(ORDER))?
+  let want = "<html><title>Commande 42</title>\n<h1>Café Montréal</h1>\n<p>Bonjour Léa</p>\n<main><li>latte: 5,25 $</li>\n<li>croissant: 3,75 $</li>\n<a href=\"https://example.com/orders/42\" class=\"btn big\">Voir !</a>\n\n</main>\n<p>Merci</p>\n</html>\n"
+  assert_eq(html, want)
+}
+
+fn test_folder_loader_refuses_names_that_leave_it() {
+  let l = template.folder("testdata/views")
+  for bad in ["../x", "/etc/passwd", "~root", "a\\b", ".hidden", "", "a..b", "a.", "a//b"] {
+    match l(bad) {
+      ok(_) -> assert(false, "{bad} was read")
+      err(e) -> assert_eq(kind(e), "Invalid")
+    }
+  }
+  match l("emails.nope") {
+    ok(_) -> assert(false, "found")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+  match l("emails") {
+    ok(_) -> assert(false, "a folder")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+  let txt = template.folder_with("testdata/views", [".txt"])
+  assert_eq(txt("emails.order") catch "", "plain " + '{{ $order->id }}' + "\n")
+}
+
+fn test_includes() -> ! {
+  let m = {"main": '[@include(\'part\')][@include(\'part\', [\'x\' => 2])][@includeIf(\'nope\')][@includeIf(\'part\')]', "part": '{{ $x }}'}
+  assert_eq(render_map(m, "main", '{"x": 1}'), "[1][2][][1]")
+  let w = {"main": '@includeWhen($on, \'part\', [\'x\' => 3])|@includeUnless($on, \'part\')|@includeFirst([\'nope\', \'part\'])|@includeFirst([\'part\'], [\'x\' => 5])', "part": '{{ $x }}'}
+  assert_eq(render_map(w, "main", '{"x": 1, "on": true}'), "3||1|5")
+  assert_eq(render_map(w, "main", '{"x": 1, "on": false}'), "|1|1|5")
+  assert(fails_map({"main": '@includeFirst([\'a\', \'b\'])'}, "main", '{}').contains("found none"), "first")
+  assert(fails_map({"main": '@include(\'nope\')'}, "main", '{}').contains("main:1:1: there is no template \"nope\""), "missing")
+  assert(fails_map({"main": '@include(\'part\', 5)', "part": "x"}, "main", '{}').contains("must be an object"), "data")
+  assert(fails_map({"main": '@include(5)'}, "main", '{}').contains("must be text"), "name")
+  assert(fails_map({"main": '@include()'}, "main", '{}').contains("takes 1 to 2 values"), "args")
+  assert(fails_map({"main": '@include(\'main\')'}, "main", '{}').contains("nested more than 32 deep"), "loop")
+  assert(fails_map({"main": '@include(\'bad\')', "bad": '{{ $nope }}'}, "main", '{}').contains("bad:1:4: $nope is not defined"), "inner position")
+}
+
+fn test_each() -> ! {
+  let m = {"main": '@each(\'item\', $list, \'it\')|@each(\'item\', $none, \'it\', \'raw|rien\')|@each(\'item\', $none, \'it\', \'empty\')|@each(\'item\', $none, \'it\')', "item": '{{ $key }}{{ $it }}', "empty": "vide"}
+  assert_eq(render_map(m, "main", '{"list": ["a", "b"], "none": []}'), "0a1b|rien|vide|")
+  assert_eq(render_map(m, "main", '{"list": {"x": "a"}, "none": []}'), "xa|rien|vide|")
+  let small = template.engine_with(template.Options(max_loop: 1))?.with_loader(template.from_map(m))
+  assert((small.render_value("main", jsonvalue.parse('{"list": [1, 2], "none": []}')) catch e { e.message }).contains("more than max_loop"), "loop")
+  let tiny = template.engine_with(template.Options(max_output: 3))?.with_loader(template.from_map(m))
+  assert((tiny.render_value("main", jsonvalue.parse('{"list": ["aa", "bb"], "none": []}')) catch e { e.message }).contains("over 3 bytes"), "size")
+}
+
+fn test_layouts_three_levels() -> ! {
+  let m = {
+    "base": '<@yield(\'title\')>@section(\'nav\')base-nav @show|@yield(\'body\', \'vide\')|@hasSection(\'nav\')has @endif@sectionMissing(\'x\')miss @endif',
+    "mid": '@extends(\'base\')@section(\'nav\')mid @parent@endsection@section(\'title\', \'T\')',
+    "child": '@extends(\'mid\')ignored @section(\'nav\')child @parent@stop@section(\'body\')B @endsection',
+    "app": '@extends(\'base\')@section(\'body\')1 @endsection@section(\'body\')2 @append@section(\'nav\')N @overwrite',
+  }
+  assert_eq(render_map(m, "child", '{}'), "<T>child mid base-nav |B |has miss ")
+  assert_eq(render_map(m, "mid", '{}'), "<T>mid base-nav |vide|has miss ")
+  assert_eq(render_map(m, "app", '{}'), "<>N |1 2 |has miss ")
+  assert(fails_map({"a": '@extends($n)'}, "a", '{"n": 1}').contains("must be text"), "name")
+  assert(fails_map({"a": '@section()'}, "a", '{}').contains("@section takes a name"), "args")
+}
+
+fn test_stacks() -> ! {
+  let m = {"page": '@push(\'js\')a @endpush@prepend(\'js\')b @endprepend@push(\'js\')c @endpush@stack(\'js\')|@stack(\'none\')'}
+  assert_eq(render_map(m, "page", '{}'), "b a c |")
+}
+
+fn test_components() -> ! {
+  let m = {
+    "components.alert": '@props([\'type\' => \'info\', \'message\'])<div class="alert-{{ $type }}" {{ $attributes }}>{{ $title ?? "" }}|{{ $message }}|{{ $slot }}|{{ $userName ?? "" }}</div>',
+    "a": '<x-alert type="error" message="Oups" id="m{{ $n }}" disabled :count="1 + 1" ::x="y" user-name="léa"><x-slot:title><b>T</b></x-slot>corps <i>!</i></x-alert>',
+    "b": '<x-alert message="m" /><x-alert message="&" title="t"></x-alert>',
+    "c": '@component(\'components.alert\', [\'message\' => \'M\'])@slot(\'title\')Tt @endslot @slot(\'footer\', \'F\')C @endcomponent',
+    "d": '<x-alert message="x"><x-slot name="title">N</x-slot></x-alert>',
+    "e": '<x-dynamic-component :component="$which" message="dyn" />',
+  }
+  assert_eq(render_map(m, "a", '{"n": 7}'), '<div class="alert-error" id="m7" disabled count="2" :x="y" user-name="léa"><b>T</b>|Oups|corps <i>!</i>|léa</div>')
+  assert_eq(render_map(m, "b", '{}'), '<div class="alert-info" >|m||</div><div class="alert-info" title="t">t|&amp;||</div>')
+  assert_eq(render_map(m, "c", '{}'), '<div class="alert-info" >Tt |M| C |</div>')
+  assert_eq(render_map(m, "d", '{}'), '<div class="alert-info" >N|x||</div>')
+  assert_eq(render_map(m, "e", '{"which": "alert"}'), '<div class="alert-info" >|dyn||</div>')
+}
+
+fn test_component_attributes_functions() -> ! {
+  let m = {
+    "components.box": '<p {{ $attributes->merge([\'class\' => \'box\', \'role\' => \'note\']) }}>|{{ $attributes->only(\'id\') }}|{{ $attributes->except([\'id\', \'class\']) }}|{{ empty($attributes) ? "vide" : "plein" }}|{{ $attributes->get(\'id\') }}|{{ $attributes->has(\'id\') ? 1 : 0 }}</p>',
+    "a": '<x-box id="i" class="c" role="r" />',
+    "b": '<x-box />',
+  }
+  assert_eq(render_map(m, "a", '{}'), '<p id="i" class="box c" role="r">|id="i"|role="r"|plein|i|1</p>')
+  assert_eq(render_map(m, "b", '{}'), '<p class="box" role="note">|||vide||0</p>')
+}
+
+fn test_component_errors() {
+  assert(fails_map({"a": '<x-nope />'}, "a", '{}').contains("there is no template \"components.nope\""), "missing")
+  assert(fails_map({"a": '<x-a>'}, "a", '{}').contains("<x-a> is never closed"), "unclosed")
+  assert(fails_map({"a": '</x-a>'}, "a", '{}').contains("closes a tag that isn't open"), "stray")
+  assert(fails_map({"a": '<x-a b="c'}, "a", '{}').contains("the value of b is never closed"), "attr")
+  assert(fails_map({"a": '<x-a b=c>'}, "a", '{}').contains("must be in quotes"), "quotes")
+  assert(fails_map({"a": '<x-a '}, "a", '{}').contains("never closed with >"), "tag")
+  assert(fails_map({"a": '<x-a =x>'}, "a", '{}').contains("expected an attribute name"), "name")
+  assert(fails_map({"a": '<x-a b="{{ x">'}, "a", '{}').contains("never closed"), "echo in attr")
+  assert(fails_map({"a": '@slot(\'x\') @endslot'}, "a", '{}').contains("a slot belongs inside a component"), "slot")
+  assert(fails_map({"a": '@slot()'}, "a", '{}').contains("@slot takes a name"), "slot args")
+  assert(fails_map({"a": '@component()'}, "a", '{}').contains("@component takes a name"), "component args")
+  assert(fails_map({"a": '@props([1])'}, "a", '{}').contains("@props needs names"), "props")
+  assert_eq(render_map({"a": '<x- foo>'}, "a", '{}') catch e { e.message }, "<x- foo>")
+}
+
+fn test_components_can_be_turned_off() -> ! {
+  let t = template.compile_with("t", '<x-alert>', template.Options(components: false))?
+  assert_eq(template.render(t, {"a": 1})?, "<x-alert>")
+}
+
+fn test_engine_api() -> ! {
+  let e = template.engine().add("hi", 'Bonjour {{ $name }}')?
+  assert_eq(e.render("hi", {"name": "Léa"})?, "Bonjour Léa")
+  let t = e.get("hi")?
+  assert_eq(t.name, "hi")
+  assert_eq(e.render_template(e.compile("x", '{{ $name }}!')?, jsonvalue.parse('{"name": "Ana"}')), "Ana!")
+  match e.get("nope") {
+    ok(_) -> assert(false, "found")
+    err(x) -> assert_eq(kind(x), "NotFound")
+  }
+  match e.render("hi", [1, 2]) {
+    ok(_) -> assert(false, "list data")
+    err(x) -> assert(x.message.contains("the data must be an object"), "data")
+  }
+  assert_eq(template.engine().add("x", "x")?.render_value("x", jsonvalue.Null)?, "x")
+  let lazy = with_map({"a": 'A @include($which)', "b": "B"})
+  assert_eq(lazy.get("a")?.name, "a")
+  assert_eq(lazy.render("a", {"which": "b"})?, "A B")
+  let preloaded = with_map({"a": '@include(\'b\')@include(\'gone\')', "b": "B"}).load("a")?
+  assert_eq(preloaded.templates.len(), 2)
+  match with_map({"a": '@include(\'b\')', "b": '{{'}).load("a") {
+    ok(_) -> assert(false, "bad dep")
+    err(x) -> assert(x.message.contains("b:1:1"), "dep error")
+  }
+  assert_eq(template.render_string('{{ $a }}', {"a": "z"})?, "z")
+}
+
+fn test_bad_options() {
+  for o in [template.Options(mode: "pdf"), template.Options(missing: "zero"), template.Options(locale: "pt-BR"), template.Options(echo_open: "")] {
+    match template.engine_with(o) {
+      ok(_) -> assert(false, "accepted")
+      err(e) -> assert_eq(kind(e), "Invalid")
+    }
+  }
+  match template.engine_with(template.Options(zone: "Nowhere/Atlantis")) {
+    ok(_) -> assert(false, "zone")
+    err(e) -> assert_eq(kind(e), "NotFound")
+  }
+}
+
+fn test_other_delimiters() -> ! {
+  let o = template.Options(echo_open: "[[", echo_close: "]]", raw_open: "[!", raw_close: "!]")
+  let t = template.compile_with("t", '[[ $a ]] [! $a !] [[-- c --]] {{ $a }} @[[ x ]]', o)?
+  assert_eq(template.render(t, {"a": "<b>"})?, '&lt;b&gt; <b>  {{ $a }} [[ x ]]')
+}
