@@ -2,6 +2,6 @@
   "name": "template",
   "license": "Apache-2.0",
   "dependencies": {
-    "jsonvalue": "../jsonvalue"
+    "jsonvalue": "github.com/binx-packages/jsonvalue@main"
   }
 }

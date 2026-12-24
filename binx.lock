@@ -1,0 +1,10 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/jsonvalue": {
+      "version": "main",
+      "commit": "faea7a9b4c3ba4c8e18ce19481e0294216ea0d31",
+      "sha256": "b19b9571169137d6d3aaee1817cfb4bc69737077f66f08b11d31973700128f0d"
+    }
+  }
+}
