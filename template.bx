@@ -219,16 +219,19 @@ type Engine {
 
   // Renders the template `name` with `data`: any value that is a JSON
   // object (a type of yours, a Map, ...).
+  @trusted(html)
   fn render(self, name: String, data: Json) -> String! {
     self.render_value(name, jsonvalue.parse(data))
   }
 
   // The same, with the data as a jsonvalue tree.
+  @trusted(html)
   fn render_value(self, name: String, data: jsonvalue.Value) -> String! {
     render_top(self, self.get(name), data)
   }
 
   // Renders a template that isn't kept in the engine.
+  @trusted(html)
   fn render_template(self, t: Template, data: jsonvalue.Value) -> String! {
     render_top(self, t, data)
   }
@@ -272,17 +275,20 @@ fn compile_with(name: String, source: String, o: Options) -> Template! {
 
 // Renders a template with `data` (an object: a type, a Map, ...), with
 // the options it was read with and no other templates.
+@trusted(html)
 fn render(t: Template, data: Json) -> String! {
   render_value(t, jsonvalue.parse(data))
 }
 
 // The same, with the data as a jsonvalue tree.
+@trusted(html)
 fn render_value(t: Template, data: jsonvalue.Value) -> String! {
   render_top(engine_with(t.options), t, data)
 }
 
 // Reads and renders in one step (the template is read every time: for
 // repeated use, compile once).
+@trusted(html)
 fn render_string(source: String, data: Json) -> String! {
   render_value(compile(source), jsonvalue.parse(data))
 }
@@ -4495,6 +4501,7 @@ private fn localized(layout: String, t: time.Time, locale: String) -> String {
 // ================================================================ HTML and SMS
 
 // Text made safe inside HTML: & < > " ' as entities, as Laravel's e().
+@trusted(html)
 fn escape_html(s: String) -> String {
   html_escape(s)
 }
